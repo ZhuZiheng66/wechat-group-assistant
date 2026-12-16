@@ -87,8 +87,8 @@ def check(group,expected_hwnd=None):
     if expected_hwnd is not None and hwnd!=expected_hwnd: raise Uncertain('前台窗口发生变化，已停止发送')
     image=ImageGrab.grab(bbox=rect)
     w,h=image.size
-    # Calibrated for Weixin 4.1 / 4.2 desktop UI (top bar starts near y=0).
-    titles=ocr(image.crop((int(w*.26),0,int(w*.86),int(h*.11))))
+    # Calibrated for Weixin 4.1 / 4.2 on both narrow windows and 2.5K maximized screens.
+    titles=ocr(image.crop((int(w*.08),0,int(w*.86),int(h*.10))))
     if not _match_title_parts(titles, group['name']):
         detail='当前聊天标题未通过核对：'+repr([(r[1],round(float(r[2]),2)) for r in titles])
         _log_ocr_diag(f'TITLE_FAIL rect={rect} size={image.size} expected={group["name"]!r} {detail}')
@@ -184,7 +184,7 @@ def send_once(group,text):
         old_clip=pyperclip.paste()
         touched=False
         try:
-            ui.click(rect[0]+int(w*.52),rect[1]+int(h*.84))
+            ui.click(rect[0]+int(w*.55),rect[1]+int(h*.88))
             if win32gui.GetForegroundWindow()!=hwnd: raise NotReady('输入前焦点变化')
             pyperclip.copy('')
             ui.hotkey('ctrl','a');ui.hotkey('ctrl','c');time.sleep(.15)
