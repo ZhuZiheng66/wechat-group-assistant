@@ -93,12 +93,17 @@ def check(group,expected_hwnd=None):
         detail='当前聊天标题未通过核对：'+repr([(r[1],round(float(r[2]),2)) for r in titles])
         _log_ocr_diag(f'TITLE_FAIL rect={rect} size={image.size} expected={group["name"]!r} {detail}')
         raise NotReady(detail)
-    bottom=ocr(image.crop((int(w*.80),int(h*.86),w,h)))
-    if not any('发送' in r[1] and float(r[2])>=.75 for r in bottom):
+    bx,by=int(w*.80),int(h*.86)
+    bottom=ocr(image.crop((bx,by,w,h)))
+    send_hit=next((r for r in bottom if '发送' in r[1] and float(r[2])>=.75), None)
+    if not send_hit:
         detail='未识别到发送按钮，窗口布局未通过检查：'+repr([(r[1],round(float(r[2]),2)) for r in bottom])
         _log_ocr_diag(f'SEND_BTN_FAIL rect={rect} size={image.size} {detail}')
         raise NotReady(detail)
-    return hwnd,rect,image
+    box=send_hit[0]
+    cx=rect[0]+bx+int(sum(p[0] for p in box)/len(box))
+    cy=rect[1]+by+int(sum(p[1] for p in box)/len(box))
+    return hwnd,rect,image,(cx,cy)
 
 def _find_weixin_window():
     import win32gui, win32process, psutil
@@ -121,17 +126,31 @@ def _find_weixin_window():
 
 
 def _activate_window(hwnd):
-    import win32gui, win32con
+    import win32gui, win32con, win32process
+    user32 = ctypes.windll.user32
+    cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+    fg_hwnd = win32gui.GetForegroundWindow()
+    fg_tid = win32process.GetWindowThreadProcessId(fg_hwnd)[0] if fg_hwnd else 0
+    target_tid = win32process.GetWindowThreadProcessId(hwnd)[0]
+    attached_fg = False
+    attached_tgt = False
     try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+        if target_tid and target_tid != cur_tid:
+            attached_tgt = bool(user32.AttachThreadInput(target_tid, cur_tid, True))
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        # Tap Alt briefly to satisfy Windows foreground lock cleanly
-        ctypes.windll.user32.keybd_event(0x12, 0, 0, 0)
-        ctypes.windll.user32.keybd_event(0x12, 0, 2, 0)
+        win32gui.BringWindowToTop(hwnd)
         win32gui.SetForegroundWindow(hwnd)
         time.sleep(.25)
     except Exception:
         pass
+    finally:
+        if attached_tgt:
+            user32.AttachThreadInput(target_tid, cur_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(fg_tid, cur_tid, False)
 
 
 def _ensure_group_open(group):
@@ -177,9 +196,9 @@ def send_once(group,text):
     if not text.strip(): raise NotReady('禁止发送空消息')
     with LOCK:
         if idle_seconds()<2: raise NotReady('等待键鼠空闲')
-        time.sleep(random.uniform(1.5, 3.5))
+        time.sleep(random.uniform(0.4, 1.0))
         if idle_seconds()<2: raise NotReady('等待键鼠空闲')
-        prev_hwnd, switched, hwnd, rect, img = _ensure_group_open(group)
+        prev_hwnd, switched, hwnd, rect, img, send_pos = _ensure_group_open(group)
         w,h=img.size
         old_clip=pyperclip.paste()
         touched=False
@@ -189,18 +208,17 @@ def send_once(group,text):
             pyperclip.copy('')
             ui.hotkey('ctrl','a');ui.hotkey('ctrl','c');time.sleep(.15)
             if pyperclip.paste().strip(): raise NotReady('输入框内有草稿，未覆盖')
-            check(group,hwnd)
+            _,_,_,send_pos=check(group,hwnd)
             pyperclip.copy(text);touched=True
-            ui.hotkey('ctrl','v');time.sleep(.25)
+            ui.hotkey('ctrl','v');time.sleep(.2)
             if win32gui.GetForegroundWindow()!=hwnd: raise Uncertain('粘贴后焦点变化；请人工检查草稿')
             pyperclip.copy('');ui.hotkey('ctrl','a');ui.hotkey('ctrl','c');time.sleep(.15)
             if pyperclip.paste().replace('\r\n','\n')!=text.replace('\r\n','\n'):
                 raise Uncertain('输入框文本校验失败；没有点击发送')
-            check(group,hwnd)
-            ui.press('end')
+            _,_,_,send_pos=check(group,hwnd)
             if win32gui.GetForegroundWindow()!=hwnd: raise Uncertain('发送前焦点变化')
-            ui.hotkey('alt','s')
-            _log_ocr_diag(f'SENT_OK group={group["name"]!r} len={len(text)} switched={switched}')
+            ui.click(send_pos[0], send_pos[1])
+            _log_ocr_diag(f'SENT_OK group={group["name"]!r} len={len(text)} switched={switched} click={send_pos}')
             return True
         except NotReady as e:
             if touched: raise Uncertain(str(e)+'；已保留草稿，禁止自动重试') from None
