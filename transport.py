@@ -11,8 +11,24 @@ import unicodedata
 from pathlib import Path
 import core
 
+try:
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
 LOCK=threading.Lock()
 ENGINE=None
+
+
+def _log_ocr_diag(msg):
+    try:
+        with (core.DATA / 'ocr-debug.log').open('a', encoding='utf-8') as f:
+            f.write(f'{core.now().isoformat()} | {msg}\n')
+    except Exception:
+        pass
 
 class NotReady(ValueError): pass
 class Uncertain(ValueError): pass
@@ -23,6 +39,18 @@ def norm(text):
 def title_matches(observed,expected):
     observed=re.sub(r'[（(]\s*\d+\s*[）)]\s*$','',observed.strip())
     return norm(observed)==norm(expected)
+
+
+def _match_title_parts(titles, expected):
+    parts=sorted(titles,key=lambda r:min(p[0] for p in r[0]))
+    joined=' '.join(r[1] for r in parts)
+    if parts and all(float(r[2])>=.80 for r in parts) and title_matches(joined, expected):
+        return True
+    # Weixin 4.2 top bar may include adjacent sidebar text; check any high-confidence segment
+    for r in parts:
+        if float(r[2])>=.80 and title_matches(str(r[1]), expected):
+            return True
+    return False
 
 def ocr(img):
     global ENGINE
@@ -59,15 +87,17 @@ def check(group,expected_hwnd=None):
     if expected_hwnd is not None and hwnd!=expected_hwnd: raise Uncertain('前台窗口发生变化，已停止发送')
     image=ImageGrab.grab(bbox=rect)
     w,h=image.size
-    # The window layout is calibrated to the observed standard Weixin desktop UI.
-    titles=ocr(image.crop((int(w*.35),int(h*.045),int(w*.78),int(h*.12))))
-    title_parts=sorted(titles,key=lambda r:min(p[0] for p in r[0]))
-    joined=' '.join(r[1] for r in title_parts)
-    if not (title_parts and all(float(r[2])>=.85 for r in title_parts) and title_matches(joined,group['name'])):
-        raise NotReady('当前聊天标题未通过核对：'+repr([(r[1],round(float(r[2]),2)) for r in titles]))
-    bottom=ocr(image.crop((int(w*.87),int(h*.90),w,h)))
-    if not any('发送' in r[1] and float(r[2])>=.80 for r in bottom):
-        raise NotReady('未识别到发送按钮，窗口布局未通过检查')
+    # Calibrated for Weixin 4.1 / 4.2 desktop UI (top bar starts near y=0).
+    titles=ocr(image.crop((int(w*.26),0,int(w*.86),int(h*.11))))
+    if not _match_title_parts(titles, group['name']):
+        detail='当前聊天标题未通过核对：'+repr([(r[1],round(float(r[2]),2)) for r in titles])
+        _log_ocr_diag(f'TITLE_FAIL rect={rect} size={image.size} expected={group["name"]!r} {detail}')
+        raise NotReady(detail)
+    bottom=ocr(image.crop((int(w*.80),int(h*.86),w,h)))
+    if not any('发送' in r[1] and float(r[2])>=.75 for r in bottom):
+        detail='未识别到发送按钮，窗口布局未通过检查：'+repr([(r[1],round(float(r[2]),2)) for r in bottom])
+        _log_ocr_diag(f'SEND_BTN_FAIL rect={rect} size={image.size} {detail}')
+        raise NotReady(detail)
     return hwnd,rect,image
 
 def send_once(group,text):
@@ -78,15 +108,15 @@ def send_once(group,text):
     if not text.strip(): raise NotReady('禁止发送空消息')
     with LOCK:
         if idle_seconds()<2: raise NotReady('等待键鼠空闲')
-        time.sleep(random.uniform(3.0, 7.0))
         hwnd,rect,img=check(group)
+        time.sleep(random.uniform(2.0, 4.5))
+        if idle_seconds()<2 or win32gui.GetForegroundWindow()!=hwnd:
+            raise NotReady('等待键鼠空闲与微信窗口稳定')
         w,h=img.size
-        draft=ocr(img.crop((int(w*.36),int(h*.79),int(w*.96),int(h*.90))))
-        if any(str(r[1]).strip() for r in draft): raise NotReady('输入框中已有内容，未覆盖草稿')
         old_clip=pyperclip.paste()
         touched=False
         try:
-            ui.click(rect[0]+int(w*.52),rect[1]+int(h*.82))
+            ui.click(rect[0]+int(w*.52),rect[1]+int(h*.84))
             if win32gui.GetForegroundWindow()!=hwnd: raise NotReady('输入前焦点变化')
             pyperclip.copy('')
             ui.hotkey('ctrl','a');ui.hotkey('ctrl','c');time.sleep(.15)
@@ -102,12 +132,14 @@ def send_once(group,text):
             ui.press('end')
             if win32gui.GetForegroundWindow()!=hwnd: raise Uncertain('发送前焦点变化')
             ui.hotkey('alt','s')
+            _log_ocr_diag(f'SENT_OK group={group["name"]!r} len={len(text)}')
             return True
         except NotReady as e:
             if touched: raise Uncertain(str(e)+'；已保留草稿，禁止自动重试') from None
             raise
         except Uncertain: raise
-        except Exception:
+        except Exception as exc:
+            _log_ocr_diag(f'SEND_EXC {type(exc).__name__}: {exc}')
             if touched: raise Uncertain('发送结果不确定，禁止自动重试') from None
             raise NotReady('发送前检查失败，请检查窗口状态') from None
         finally:

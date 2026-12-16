@@ -103,7 +103,7 @@ def process_incoming(mid):
                 picture=quoted_images.load(r['group_id'],quote['quote_id'])
                 result=core.answer(r['group_id'],r['text'],image=picture)['answer']
             except ValueError as exc:
-                result='暂时没能读取这张引用图片：'+str(exc)+' [捂脸]'
+                result='暂时没能读取这张引用图片：'+str(exc)
         elif any(w in r['text'] for w in ('总结','回顾','日报','周报')) and any(w in r['text'] for w in ('群聊','群消息','聊天记录','本群','群里','周报','日报')):
             if any(word in r['text'] for word in ('今天','今日','日报')):
                 result=core.daily_report(r['group_id'],export_md=False)['content']
