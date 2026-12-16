@@ -100,6 +100,75 @@ def check(group,expected_hwnd=None):
         raise NotReady(detail)
     return hwnd,rect,image
 
+def _find_weixin_window():
+    import win32gui, win32process, psutil
+    found=[]
+    def cb(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd): return True
+            if win32gui.GetWindowText(hwnd)!='微信': return True
+            _, pid=win32process.GetWindowThreadProcessId(hwnd)
+            if Path(psutil.Process(pid).exe()).name.lower()=='weixin.exe':
+                found.append(hwnd)
+        except Exception:
+            pass
+        return True
+    try:
+        win32gui.EnumWindows(cb, None)
+    except Exception:
+        pass
+    return found[0] if found else None
+
+
+def _activate_window(hwnd):
+    import win32gui, win32con
+    try:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        # Tap Alt briefly to satisfy Windows foreground lock cleanly
+        ctypes.windll.user32.keybd_event(0x12, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(0x12, 0, 2, 0)
+        win32gui.SetForegroundWindow(hwnd)
+        time.sleep(.25)
+    except Exception:
+        pass
+
+
+def _ensure_group_open(group):
+    import pyautogui as ui
+    import pyperclip
+    import win32gui
+    prev_hwnd = win32gui.GetForegroundWindow()
+    wx_hwnd = _find_weixin_window()
+    if not wx_hwnd:
+        raise NotReady('未找到已打开的微信主窗口（请取消托盘隐藏）')
+    switched = (prev_hwnd != wx_hwnd)
+    if switched:
+        _activate_window(wx_hwnd)
+    try:
+        return prev_hwnd, switched, *check(group)
+    except NotReady as first_err:
+        if '当前聊天标题未通过核对' not in str(first_err):
+            if switched and prev_hwnd:
+                _activate_window(prev_hwnd)
+            raise
+        # Auto-navigate to the target group via Ctrl+F search, then re-verify with strict OCR
+        old_clip = pyperclip.paste()
+        try:
+            pyperclip.copy(group['name'])
+            ui.hotkey('ctrl', 'f'); time.sleep(.25)
+            ui.hotkey('ctrl', 'a'); ui.hotkey('ctrl', 'v'); time.sleep(.55)
+            ui.press('enter'); time.sleep(.45)
+        finally:
+            pyperclip.copy(old_clip)
+        try:
+            return prev_hwnd, switched, *check(group)
+        except Exception:
+            if switched and prev_hwnd:
+                _activate_window(prev_hwnd)
+            raise
+
+
 def send_once(group,text):
     import pyautogui as ui
     import pyperclip
@@ -108,10 +177,9 @@ def send_once(group,text):
     if not text.strip(): raise NotReady('禁止发送空消息')
     with LOCK:
         if idle_seconds()<2: raise NotReady('等待键鼠空闲')
-        hwnd,rect,img=check(group)
-        time.sleep(random.uniform(2.0, 4.5))
-        if idle_seconds()<2 or win32gui.GetForegroundWindow()!=hwnd:
-            raise NotReady('等待键鼠空闲与微信窗口稳定')
+        time.sleep(random.uniform(1.5, 3.5))
+        if idle_seconds()<2: raise NotReady('等待键鼠空闲')
+        prev_hwnd, switched, hwnd, rect, img = _ensure_group_open(group)
         w,h=img.size
         old_clip=pyperclip.paste()
         touched=False
@@ -132,7 +200,7 @@ def send_once(group,text):
             ui.press('end')
             if win32gui.GetForegroundWindow()!=hwnd: raise Uncertain('发送前焦点变化')
             ui.hotkey('alt','s')
-            _log_ocr_diag(f'SENT_OK group={group["name"]!r} len={len(text)}')
+            _log_ocr_diag(f'SENT_OK group={group["name"]!r} len={len(text)} switched={switched}')
             return True
         except NotReady as e:
             if touched: raise Uncertain(str(e)+'；已保留草稿，禁止自动重试') from None
@@ -144,6 +212,9 @@ def send_once(group,text):
             raise NotReady('发送前检查失败，请检查窗口状态') from None
         finally:
             pyperclip.copy(old_clip)
+            if switched and prev_hwnd and prev_hwnd != hwnd:
+                time.sleep(.2)
+                _activate_window(prev_hwnd)
 
 def deliver_pending():
     cfg=core.config()
