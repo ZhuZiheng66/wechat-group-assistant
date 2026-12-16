@@ -3,6 +3,7 @@ Never switches chats or steals focus. OCR title + empty draft + foreground check
 precede input. A send with uncertain outcome is never retried automatically.
 """
 import ctypes
+import random
 import re
 import threading
 import time
@@ -77,6 +78,7 @@ def send_once(group,text):
     if not text.strip(): raise NotReady('禁止发送空消息')
     with LOCK:
         if idle_seconds()<2: raise NotReady('等待键鼠空闲')
+        time.sleep(random.uniform(3.0, 7.0))
         hwnd,rect,img=check(group)
         w,h=img.size
         draft=ocr(img.crop((int(w*.36),int(h*.79),int(w*.96),int(h*.90))))
@@ -114,12 +116,33 @@ def send_once(group,text):
 def deliver_pending():
     cfg=core.config()
     if cfg['paused'] or cfg['transport'] not in ('foreground_ocr','background_native'): return
+    today_prefix=core.now().strftime('%Y-%m-%d')
     with core.db() as c:
-        row=c.execute("SELECT o.* FROM outbox o JOIN groups g ON g.id=o.group_id WHERE o.status='draft' AND o.kind='answer' AND g.enabled=1 AND g.reply_enabled=1 ORDER BY o.id LIMIT 1").fetchone()
-        if not row: return
-        item=dict(row)
-        group=dict(c.execute('SELECT * FROM groups WHERE id=?',(item['group_id'],)).fetchone())
-        c.execute("UPDATE outbox SET status='sending',error=NULL WHERE id=?",(item['id'],))
+        rows=c.execute("SELECT o.* FROM outbox o JOIN groups g ON g.id=o.group_id WHERE o.status='draft' AND o.kind IN ('answer','daily','warmup_auto','warmup_manual') AND g.enabled=1 AND g.reply_enabled=1 ORDER BY o.id LIMIT 20").fetchall()
+        item=None
+        group=None
+        for cand in rows:
+            d=dict(cand)
+            if len(d['content'] or '')>1800 or not (d['content'] or '').strip():
+                c.execute("UPDATE outbox SET status='failed',error='正文为空或超过 1800 字上限，已自动中止以防阻塞队列' WHERE id=?",(d['id'],))
+                continue
+            if d['kind']=='daily':
+                if not cfg.get('daily_send') or not str(d['created']).startswith(today_prefix):
+                    c.execute("UPDATE outbox SET status='cancelled',error='每日自动发群已关闭或草稿已跨天过期' WHERE id=?",(d['id'],))
+                    continue
+            elif d['kind']=='warmup_auto':
+                if not (cfg.get('warmup_enabled') and cfg.get('warmup_send')) or not str(d['created']).startswith(today_prefix):
+                    c.execute("UPDATE outbox SET status='cancelled',error='自动暖群发送已关闭或草稿已跨天过期' WHERE id=?",(d['id'],))
+                    continue
+            elif d['kind']=='warmup_manual':
+                if not str(d['created']).startswith(today_prefix):
+                    c.execute("UPDATE outbox SET status='cancelled',error='人工确认的暖群草稿已跨天过期' WHERE id=?",(d['id'],))
+                    continue
+            item=d
+            group=dict(c.execute('SELECT * FROM groups WHERE id=?',(item['group_id'],)).fetchone())
+            c.execute("UPDATE outbox SET status='sending',error=NULL WHERE id=?",(item['id'],))
+            break
+        if not item: return
     try:
         if cfg['transport']=='background_native':
             import background_transport

@@ -67,10 +67,12 @@ def state():
         groups=[dict(x) for x in c.execute('''SELECT g.*,count(m.id) AS message_count,min(m.ts) AS first_ts,max(m.ts) AS last_ts
           FROM groups g LEFT JOIN messages m ON m.group_id=g.id GROUP BY g.id''')]
         reports=[dict(x) for x in c.execute('SELECT r.*,g.name FROM reports r JOIN groups g ON g.id=r.group_id ORDER BY created DESC LIMIT 50')]
+        warmups=[dict(x, content_hash=core.content_hash(x['content'])) for x in c.execute('SELECT w.*,g.name FROM warmup_logs w JOIN groups g ON g.id=w.group_id ORDER BY created DESC LIMIT 20')]
         outbox=[dict(x) for x in c.execute('SELECT o.*,g.name FROM outbox o JOIN groups g ON g.id=o.group_id ORDER BY o.id DESC LIMIT 50')]
         events=[dict(x) for x in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 25')]
     import local_source
     import message_events
+    import knowledge_base
     cfg=core.config()
     ready=False
     detail='发送已关闭；入站监听与答疑草稿独立运行。'
@@ -84,29 +86,57 @@ def state():
             detail='后台发送模块未连接。请通过“启动后台微信.cmd”打开兼容客户端并登录；不会自动退回前台操作。'
     elif cfg['transport']=='foreground_ocr':
         ready=True
-        detail='旧前台模式：必须打开目标群、输入框为空、键鼠空闲。'
-    return jsonify(config=core.config(),key_saved=(core.DATA/'api-key.dpapi').exists(),local_source_ready=local_source.available(),groups=groups,reports=reports,
+        detail='前台 OCR 专机模式（带 3–7 秒拟人延迟）：保持目标微信群在前台、输入框为空、键鼠空闲即可自动发送。'
+    return jsonify(config=core.config(),key_saved=(core.DATA/'api-key.dpapi').exists(),local_source_ready=local_source.available(),
+        kb=knowledge_base.status(),groups=groups,reports=reports,warmups=warmups,
         listener=dict(message_events.STATUS),outbox=outbox,events=events,transport=dict(ready=ready,detail=detail))
 
 @app.post('/api/config')
 def save_config():
-    d=request.get_json()
-    url=d.get('base_url',core.config()['base_url'])
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict): raise ValueError('请求体必须是 JSON 对象')
+    d=dict(d)
+    cur_cfg=core.config()
+    url=d.get('base_url',cur_cfg['base_url'])
+    if not isinstance(url,str): raise ValueError('模型地址格式无效')
     p=urlparse(url)
     if p.scheme!='https' and p.hostname not in ('127.0.0.1','localhost'): raise ValueError('模型地址必须使用 HTTPS')
     if p.username or p.password: raise ValueError('地址中不能嵌入凭据')
-    if d.get('transport','disabled') not in ('disabled','foreground_ocr','background_native'): raise ValueError('不支持的发送通道')
-    if 'weekly_time' in d:
-        from datetime import datetime
-        try: datetime.strptime(d['weekly_time'],'%H:%M')
-        except ValueError: raise ValueError('时间应为 HH:MM')
-    if 'weekly_day' in d and int(d['weekly_day']) not in range(7): raise ValueError('星期无效')
-    for k in ('paused','sync_enabled','web_enabled'):
+    if 'transport' in d and d['transport'] not in ('disabled','foreground_ocr','background_native'): raise ValueError('不支持的发送通道')
+    for tk in ('weekly_time','daily_time'):
+        if tk in d:
+            if not isinstance(d[tk],str): raise ValueError('时间应为 HH:MM')
+            from datetime import datetime
+            try: d[tk]=datetime.strptime(d[tk].strip(),'%H:%M').strftime('%H:%M')
+            except ValueError: raise ValueError('时间应为 HH:MM')
+    def _int_field(key, lo, hi, label):
+        val=d[key]
+        if isinstance(val,bool) or not isinstance(val,int):
+            if isinstance(val,str) and val.strip().isdigit(): val=int(val.strip())
+            else: raise ValueError(label)
+        if not (lo<=val<=hi): raise ValueError(label)
+        d[key]=val
+    if 'weekly_day' in d: _int_field('weekly_day',0,6,'星期无效')
+    if 'warmup_idle_hours' in d: _int_field('warmup_idle_hours',1,48,'冷场小时数应在 1–48 之间')
+    if 'warmup_start_hour' in d: _int_field('warmup_start_hour',0,23,'暖群开始小时应在 0–23 之间')
+    if 'warmup_end_hour' in d: _int_field('warmup_end_hour',1,24,'暖群结束小时应在 1–24 之间')
+    s_hr=d.get('warmup_start_hour',cur_cfg.get('warmup_start_hour',10))
+    e_hr=d.get('warmup_end_hour',cur_cfg.get('warmup_end_hour',22))
+    if s_hr>=e_hr: raise ValueError('暖群时间段不合法（开始小时须小于结束小时）')
+    if 'kb_dir' in d:
+        if not isinstance(d['kb_dir'],str): raise ValueError('知识库目录必须是字符串')
+        kb_val=d['kb_dir'].strip()
+        if kb_val:
+            from pathlib import Path
+            if '..' in Path(kb_val).parts or not Path(kb_val).is_dir():
+                raise ValueError('知识库目录不存在或包含非法路径')
+        d['kb_dir']=kb_val
+    for k in ('paused','sync_enabled','web_enabled','daily_enabled','daily_send','warmup_enabled','warmup_send'):
         if k in d and not isinstance(d[k],bool): raise ValueError('开关必须为布尔值')
     # Changing provider requires entering that provider's key, preventing accidental credential forwarding.
-    if url.rstrip('/')!=core.config()['base_url'].rstrip('/') and not d.get('api_key'): raise ValueError('更换服务地址时请同时填写对应密钥')
-    if d.get('api_key'): core.set_key(d['api_key'])
-    core.save_config(d)
+    if url.rstrip('/')!=cur_cfg['base_url'].rstrip('/') and not d.get('api_key'): raise ValueError('更换服务地址时请同时填写对应密钥')
+    new_key=d.get('api_key') if isinstance(d.get('api_key'),str) and d.get('api_key').strip() else None
+    core.save_config(d, new_api_key=new_key)
     return jsonify(ok=True)
 
 @app.get('/api/models')
@@ -117,17 +147,25 @@ def test_model(): return task(core.llm,'你是连接测试助手。','请只回�
 
 @app.post('/api/groups')
 def save_group():
-    d=request.get_json(); name=str(d.get('name','')).strip()
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict): raise ValueError('请求体必须是 JSON 对象')
+    name=str(d.get('name','')).strip()
     if not name or len(name)>120: raise ValueError('请填写有效群名')
     gid=d.get('id') or uuid.uuid4().hex
+    remote_id=str(d.get('remote_id','')).strip()
     if d.get('weekly_send'): raise ValueError('周报必须先预览；发送通道接通前不能启用定时发群')
     with core.db() as c:
+        if remote_id:
+            dup=c.execute('SELECT id,name FROM groups WHERE remote_id=? AND id!=?',(remote_id,gid)).fetchone()
+            if dup: raise ValueError(f'稳定群 ID 已被「{dup["name"]}」绑定，禁止重复绑定同一群')
         old=c.execute('SELECT * FROM groups WHERE id=?',(gid,)).fetchone()
         live_after=old['live_after'] if old and old['reply_enabled'] else int(core.now().timestamp())
         c.execute('''INSERT INTO groups(id,name,remote_id,enabled,reply_enabled,live_after) VALUES (?,?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET name=excluded.name,remote_id=excluded.remote_id,
           enabled=excluded.enabled,reply_enabled=excluded.reply_enabled,live_after=excluded.live_after''',
-          (gid,name,str(d.get('remote_id','')),int(bool(d.get('enabled',True))),int(bool(d.get('reply_enabled',False))),live_after))
+          (gid,name,remote_id,int(bool(d.get('enabled',True))),int(bool(d.get('reply_enabled',False))),live_after))
+        if old and (old['remote_id']!=remote_id or old['name']!=name):
+            c.execute("UPDATE outbox SET status='cancelled',error='群绑定信息已变更，旧待发草稿已自动撤销' WHERE group_id=? AND status='draft'",(gid,))
     return jsonify(id=gid)
 
 @app.post('/api/discover')
@@ -161,6 +199,51 @@ def report():
     a=core.timestamp(d['start']); b=core.timestamp(d['end'])+86400
     if b<=a: raise ValueError('结束日期不能早于开始日期')
     return task(core.report,d['group_id'],a,b)
+
+@app.post('/api/daily-report')
+def daily_report_api():
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict) or not d.get('group_id'): raise ValueError('请指定目标群')
+    day_str=str(d.get('day') or '').strip() or None
+    if day_str:
+        from datetime import datetime
+        try: day_str=datetime.strptime(day_str,'%Y-%m-%d').strftime('%Y-%m-%d')
+        except ValueError: raise ValueError('日期格式应为 YYYY-MM-DD')
+    return task(core.daily_report,d['group_id'],day_str)
+
+@app.post('/api/warmup')
+def warmup_api():
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict) or not d.get('group_id'): raise ValueError('请指定目标群')
+    return task(core.generate_warmup,d['group_id'],True)
+
+@app.post('/api/warmup/queue')
+def warmup_queue_api():
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict): raise ValueError('请求体必须是 JSON 对象')
+    wid=str(d.get('warmup_id','')).strip()
+    expected_hash=str(d.get('content_hash','')).strip()
+    today=core.now().strftime('%Y-%m-%d')
+    with core.db() as c:
+        w=c.execute('SELECT w.*,g.enabled,g.reply_enabled FROM warmup_logs w JOIN groups g ON g.id=w.group_id WHERE w.id=?',(wid,)).fetchone()
+        if not w: raise ValueError('暖群记录不存在')
+        if not (w['enabled'] and w['reply_enabled']): raise ValueError('目标群未启用或未开启响应，禁止入队发群')
+        if w['day_key']!=today: raise ValueError('该暖群预览已过期（非当日），请重新生成今日暖群')
+        if w['status']!='preview': raise ValueError('今日暖群已入队，禁止重复入队')
+        actual_hash=core.content_hash(w['content'])
+        if not expected_hash or expected_hash!=actual_hash:
+            raise ValueError('暖群内容已更新，请刷新页面重新核对后再确认')
+        text=(w['content'] or '').strip()
+        if not text or len(text)>1750: raise ValueError('暖群正文长度不合法')
+        ref='warmup:'+w['group_id']+':'+w['day_key']
+        existing_out=c.execute('SELECT id,status FROM outbox WHERE ref=?',(ref,)).fetchone()
+        if existing_out and existing_out['status'] in ('draft','sending','sent','uncertain'):
+            raise ValueError('今日暖群已在发送队列中，禁止重复入队')
+        c.execute('INSERT INTO outbox(group_id,content,kind,ref,created) VALUES (?,?,?,?,?) ON CONFLICT(ref) DO UPDATE SET content=excluded.content,kind=excluded.kind,status=\'draft\',error=NULL,created=excluded.created',
+                  (w['group_id'],text,'warmup_manual',ref,core.now().isoformat()))
+        c.execute("UPDATE warmup_logs SET status='queued' WHERE id=?",(wid,))
+    core.event('暖群内容已人工确认并进入发送队列')
+    return jsonify(ok=True)
 
 if __name__=='__main__':
     connectors.start_scheduler()

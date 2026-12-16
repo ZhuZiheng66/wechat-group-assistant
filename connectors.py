@@ -103,17 +103,31 @@ def process_incoming(mid):
                 picture=quoted_images.load(r['group_id'],quote['quote_id'])
                 result=core.answer(r['group_id'],r['text'],image=picture)['answer']
             except ValueError as exc:
-                result='暂时没能读取这张引用图片：'+str(exc)+' 🖼️'
-        elif '总结' in r['text'] and any(word in r['text'] for word in ('群聊','群消息','聊天记录','上周','本周','周报')):
-            a,b=core.time_range(r['text'])
-            if a==0: a,b=core.time_range('上周')
-            result=core.report(r['group_id'],a,b)['content']
+                result='暂时没能读取这张引用图片：'+str(exc)+' [捂脸]'
+        elif any(w in r['text'] for w in ('总结','回顾','日报','周报')) and any(w in r['text'] for w in ('群聊','群消息','聊天记录','本群','群里','周报','日报')):
+            if any(word in r['text'] for word in ('今天','今日','日报')):
+                result=core.daily_report(r['group_id'],export_md=False)['content']
+            else:
+                a,b=core.time_range(r['text'])
+                if a==0: a,b=core.time_range('上周')
+                result=core.report(r['group_id'],a,b)['content']
         else:
-            response=core.answer(r['group_id'],r['text'])
+            wants_image=any(k in r['text'] for k in ('图','截图','照片','画面','报错','上面','这张','帮看','看看','界面'))
+            recent_pic=None
+            if wants_image and r['sender_id']:
+                import quoted_images
+                recent_pic=quoted_images.load_recent_by_sender(r['group_id'],r['sender_id'],r['ts'],window_sec=90)
+            if recent_pic:
+                try:
+                    response=core.answer(r['group_id'],r['text'],image=recent_pic)
+                except ValueError:
+                    response=core.answer(r['group_id'],r['text'])
+            else:
+                response=core.answer(r['group_id'],r['text'])
             result=response['answer']
-        result='【群知答疑】🤖\n'+core.wechat_plain_text(core.clean_reply(result))
+        result=core.wechat_plain_text(core.clean_reply(result))
         if len(result)>1750:
-            result=result[:1660]+'\n（内容较长，完整内容请在本地管理页查看。）'
+            result=result[:1660]+'\n（内容较长，完整内容请在本地管理页查看）'
         with core.db() as c:
             c.execute('INSERT OR IGNORE INTO outbox(group_id,content,kind,ref,created) VALUES (?,?,?,?,?)',
                       (r['group_id'],result,'answer',mid,core.now().isoformat()))
@@ -143,6 +157,45 @@ def scheduler_tick(reference=None):
                     core.report(g['id'],a,b)
                     core.event(g['name']+'：周报已生成，可在本地预览；未发送')
                 except Exception as e: core.event('周报生成失败：'+str(e),'error')
+        if cfg.get('daily_enabled') and n.strftime('%H:%M')>=cfg.get('daily_time','22:30'):
+            day_str=n.strftime('%Y-%m-%d')
+            a=core.timestamp(day_str+'T00:00:00+08:00'); b=a+86400
+            with core.db() as c:
+                already_run=c.execute('SELECT 1 FROM daily_runs WHERE group_id=? AND day_key=?',(g['id'],day_str)).fetchone()
+                has_messages=c.execute('SELECT 1 FROM messages WHERE group_id=? AND ts>=? AND ts<? AND is_self=0 LIMIT 1',(g['id'],a,b)).fetchone()
+            if not already_run and has_messages:
+                try:
+                    rep=core.daily_report(g['id'],day_str,reference=n,export_md=True)
+                    with core.db() as c:
+                        if cfg.get('daily_send') and g['reply_enabled']:
+                            c.execute('INSERT OR IGNORE INTO outbox(group_id,content,kind,ref,created) VALUES (?,?,?,?,?)',
+                                      (g['id'],rep['content'][:1750],'daily','daily:'+g['id']+':'+day_str,n.isoformat()))
+                            c.execute("INSERT OR REPLACE INTO daily_runs(group_id,day_key,status,created) VALUES (?,?,?,?)",
+                                      (g['id'],day_str,'queued',n.isoformat()))
+                        else:
+                            c.execute("INSERT OR REPLACE INTO daily_runs(group_id,day_key,status,created) VALUES (?,?,?,?)",
+                                      (g['id'],day_str,'preview',n.isoformat()))
+                    core.event(g['name']+('：今日精华已生成并进入发送队列' if (cfg.get('daily_send') and g['reply_enabled']) else '：今日精华已生成并同步到云盘知识库（仅预览，未发群）'))
+                except Exception as e: core.event('每日精华生成失败：'+str(e),'error')
+        if cfg.get('warmup_enabled') and int(cfg.get('warmup_start_hour',10))<=n.hour<int(cfg.get('warmup_end_hour',22)):
+            day_key=n.strftime('%Y-%m-%d')
+            idle_sec=max(1,int(cfg.get('warmup_idle_hours',6)))*3600
+            with core.db() as c:
+                done_today=c.execute('SELECT 1 FROM warmup_logs WHERE group_id=? AND day_key=?',(g['id'],day_key)).fetchone()
+                last_ts=c.execute('SELECT max(ts) FROM messages WHERE group_id=?',(g['id'],)).fetchone()[0]
+            if not done_today and last_ts and (int(n.timestamp())-int(last_ts))>=idle_sec:
+                try:
+                    w=core.generate_warmup(g['id'],force=False,reference=n)
+                    if not w.get('skipped'):
+                        if cfg.get('warmup_send') and g['reply_enabled']:
+                            with core.db() as c:
+                                c.execute('INSERT OR IGNORE INTO outbox(group_id,content,kind,ref,created) VALUES (?,?,?,?,?)',
+                                          (g['id'],w['content'][:1750],'warmup_auto','warmup:'+g['id']+':'+day_key,n.isoformat()))
+                                c.execute("UPDATE warmup_logs SET status='queued' WHERE id=?",(w['id'],))
+                            core.event(g['name']+'：今日冷场暖群已生成并进入发送队列')
+                        else:
+                            core.event(g['name']+'：今日冷场暖群已生成（仅预览，未发群）')
+                except Exception as e: core.event('暖群生成失败：'+str(e),'error')
 
 def start_scheduler():
     with core.db() as c:

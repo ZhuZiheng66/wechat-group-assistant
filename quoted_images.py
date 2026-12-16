@@ -34,23 +34,7 @@ def decode_dat(data,keys):
     raise ValueError('当前图片格式暂不支持')
 
 
-def load(group_id,quote_id):
-    if not str(quote_id).isdigit():raise ValueError('引用图片的消息 ID 无效')
-    with core.db() as c:
-        group=c.execute('SELECT * FROM groups WHERE id=? AND enabled=1',(group_id,)).fetchone()
-    if not group or not group['remote_id']:raise ValueError('引用图片所属群未绑定')
-    settings=json.loads((core.DATA/'local-source.json').read_text('utf8'))
-    store=Path(settings['db_storage']);account=store.parent
-    table='Msg_'+hashlib.md5(group['remote_id'].encode()).hexdigest()
-    record=None
-    for path in sorted((store/'message').glob('message_*.db')):
-        if not path.stem.removeprefix('message_').isdigit():continue
-        with local_source.snapshot(path) as c:
-            if not c.execute('SELECT 1 FROM sqlite_master WHERE name=?',(table,)).fetchone():continue
-            r=c.execute('SELECT * FROM "'+table+'" WHERE server_id=?',(quote_id,)).fetchone()
-            if r:record=dict(r);break
-    if not record or int(record['local_type'])&0xffffffff!=3:
-        raise ValueError('本机尚未找到这条引用的原图片消息，请在微信中打开该图片后重试')
+def _decode_record_image(account, record):
     body=local_source.decode(record.get('compress_content') or record.get('message_content'))
     x=ET.fromstring(body[body.index('<'):]);img=x.find('.//img')
     hashes=set()
@@ -87,3 +71,59 @@ def load(group_id,quote_id):
     return {'url':'data:image/jpeg;base64,'+base64.b64encode(best[1]).decode(),
             'description':('仅取得缩略图' if thumb else '已取得本机较大图片')+f'，原始尺寸 {best[2][0]}×{best[2][1]}；模糊内容不要猜测。',
             'width':best[2][0],'height':best[2][1],'thumbnail':thumb}
+
+
+def load(group_id,quote_id):
+    if not str(quote_id).isdigit():raise ValueError('引用图片的消息 ID 无效')
+    with core.db() as c:
+        group=c.execute('SELECT * FROM groups WHERE id=? AND enabled=1',(group_id,)).fetchone()
+    if not group or not group['remote_id']:raise ValueError('引用图片所属群未绑定')
+    settings=json.loads((core.DATA/'local-source.json').read_text('utf8'))
+    store=Path(settings['db_storage']);account=store.parent
+    table='Msg_'+hashlib.md5(group['remote_id'].encode()).hexdigest()
+    record=None
+    for path in sorted((store/'message').glob('message_*.db')):
+        if not path.stem.removeprefix('message_').isdigit():continue
+        with local_source.snapshot(path) as c:
+            if not c.execute('SELECT 1 FROM sqlite_master WHERE name=?',(table,)).fetchone():continue
+            r=c.execute('SELECT * FROM "'+table+'" WHERE server_id=?',(quote_id,)).fetchone()
+            if r:record=dict(r);break
+    if not record or int(record['local_type'])&0xffffffff!=3:
+        raise ValueError('本机尚未找到这条引用的原图片消息，请在微信中打开该图片后重试')
+    return _decode_record_image(account, record)
+
+
+def load_recent_by_sender(group_id, sender_id, before_ts, window_sec=90):
+    """Best-effort lookup for an image sent by the same member right before @mentioning."""
+    if not sender_id or not local_source.available():
+        return None
+    try:
+        with core.db() as c:
+            group=c.execute('SELECT * FROM groups WHERE id=? AND enabled=1',(group_id,)).fetchone()
+        if not group or not group['remote_id']:
+            return None
+        settings=json.loads((core.DATA/'local-source.json').read_text('utf8'))
+        store=Path(settings['db_storage']);account=store.parent
+        table='Msg_'+hashlib.md5(group['remote_id'].encode()).hexdigest()
+        since_ts=int(before_ts)-int(window_sec)
+        latest=None
+        for path in sorted((store/'message').glob('message_*.db'), reverse=True):
+            if not path.stem.removeprefix('message_').isdigit():continue
+            with local_source.snapshot(path) as c:
+                if not c.execute('SELECT 1 FROM sqlite_master WHERE name=?',(table,)).fetchone():continue
+                names={r['rowid']:r['user_name'] for r in c.execute('SELECT rowid,user_name FROM Name2Id')}
+                rows=c.execute(
+                    'SELECT * FROM "'+table+'" WHERE (local_type & 4294967295)=3 AND create_time>=? AND create_time<? ORDER BY create_time DESC,local_id DESC LIMIT 6',
+                    (since_ts, int(before_ts))).fetchall()
+                for row in rows:
+                    r=dict(row)
+                    who=names.get(r.get('real_sender_id'),'')
+                    if who==sender_id:
+                        if latest is None or r['create_time']>latest['create_time']:
+                            latest=r
+                        break
+        if not latest:
+            return None
+        return _decode_record_image(account, latest)
+    except Exception:
+        return None
