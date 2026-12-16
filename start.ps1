@@ -1,6 +1,16 @@
 $ErrorActionPreference='Stop'
 $projectDir=Split-Path -Parent $MyInvocation.MyCommand.Path
-Start-Process -FilePath (Join-Path $projectDir '.venv/Scripts/pythonw.exe') -ArgumentList ('"'+(Join-Path $projectDir 'start_background_wechat.py')+'"') -WorkingDirectory $projectDir -WindowStyle Hidden
+$cfgFile=Join-Path $projectDir 'private/config.json'
+$useBgBridge=$false
+if (Test-Path -LiteralPath $cfgFile) {
+  try {
+    $cfg=Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($cfg.transport -eq 'background_native') { $useBgBridge=$true }
+  } catch {}
+}
+if ($useBgBridge) {
+  Start-Process -FilePath (Join-Path $projectDir '.venv/Scripts/pythonw.exe') -ArgumentList ('"'+(Join-Path $projectDir 'start_background_wechat.py')+'"') -WorkingDirectory $projectDir -WindowStyle Hidden
+}
 $pidFile=Join-Path $projectDir 'private/server.pid'
 $alreadyRunning=$false
 if (Test-Path -LiteralPath $pidFile) {
