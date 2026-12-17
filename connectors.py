@@ -101,16 +101,9 @@ def process_incoming(mid):
             import quoted_images
             try:
                 picture=quoted_images.load(r['group_id'],quote['quote_id'])
-                result=core.answer(r['group_id'],r['text'],image=picture)['answer']
+                result=core.answer(r['group_id'],r['text'],image=picture,sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])['answer']
             except ValueError as exc:
                 result='暂时没能读取这张引用图片：'+str(exc)
-        elif any(w in r['text'] for w in ('总结','回顾','日报','周报')) and any(w in r['text'] for w in ('群聊','群消息','聊天记录','本群','群里','周报','日报')):
-            if any(word in r['text'] for word in ('今天','今日','日报')):
-                result=core.daily_report(r['group_id'],export_md=False)['content']
-            else:
-                a,b=core.time_range(r['text'])
-                if a==0: a,b=core.time_range('上周')
-                result=core.report(r['group_id'],a,b)['content']
         else:
             wants_image=any(k in r['text'] for k in ('图','截图','照片','画面','报错','上面','这张','帮看','看看','界面'))
             recent_pic=None
@@ -119,11 +112,11 @@ def process_incoming(mid):
                 recent_pic=quoted_images.load_recent_by_sender(r['group_id'],r['sender_id'],r['ts'],window_sec=90)
             if recent_pic:
                 try:
-                    response=core.answer(r['group_id'],r['text'],image=recent_pic)
+                    response=core.answer(r['group_id'],r['text'],image=recent_pic,sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])
                 except ValueError:
-                    response=core.answer(r['group_id'],r['text'])
+                    response=core.answer(r['group_id'],r['text'],sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])
             else:
-                response=core.answer(r['group_id'],r['text'])
+                response=core.answer(r['group_id'],r['text'],sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])
             result=response['answer']
         result=core.wechat_plain_text(core.clean_reply(result))
         if len(result)>1750:

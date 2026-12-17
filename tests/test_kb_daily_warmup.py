@@ -63,11 +63,13 @@ def test_answer_injects_knowledge_context(monkeypatch):
     seen = []
     def fake_llm(system, prompt, **kw):
         seen.append((system, prompt))
+        if '思考大脑' in system:
+            return '{"mode":"chat","count":25,"use_kb":true,"use_web":false}'
         return '改日本区填那句英文话术就行 [旺柴]'
     monkeypatch.setattr(core, 'llm', fake_llm)
     res = core.answer('demo', 'Antigravity 改区一直不过怎么办')
     assert res['kb_hits']
-    assert '一小时必过' in seen[0][1]
+    assert '一小时必过' in seen[-1][1]
     assert '改日本区' in res['answer']
 
 
@@ -153,7 +155,9 @@ def test_recent_image_only_when_requested_and_graceful_fallback(monkeypatch):
         return {'answer': '降级纯文本排查建议'}
     monkeypatch.setattr(core, 'answer', flaky_answer)
     connectors.process_incoming(mid_img)
-    assert calls == [{'image': fake_pic}, {}]
+    assert len(calls) == 2
+    assert calls[0].get('image') == fake_pic and 'image' not in calls[1]
+    assert calls[0].get('sender') == '群友C' and calls[1].get('exclude_id') == mid_img
 
 
 def test_http_guards_and_duplicate_remote_id(isolated):
