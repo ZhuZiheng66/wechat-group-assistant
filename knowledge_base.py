@@ -1,12 +1,13 @@
-"""Local & cloud Markdown knowledge base loader with priority weighting & group isolation.
+"""Local & custom Markdown knowledge base loader with priority weighting & group isolation.
 
 Hot-reloads Markdown files from the configured knowledge directory (defaulting to
-the cross-device Google Drive folder, falling back to local ./knowledge/) plus any
-sibling obsidian_knowledge/ folder. Enforces root containment (no symlink escape)
-and isolates per-group daily summaries so group A's daily notes never leak into group B.
+local ./knowledge/) plus any sibling obsidian_knowledge/ folder. Enforces root
+containment (no symlink escape) and isolates per-group daily summaries so group A's
+daily notes never leak into group B.
 """
 from datetime import datetime, timedelta
 from pathlib import Path
+import hashlib
 import re
 import jieba
 import core
@@ -19,15 +20,24 @@ STOP = {
 
 
 def _tokenize(text):
-    return [
-        t.lower()
-        for t in jieba.cut_for_search(text)
-        if len(t.strip()) >= 1 and t.lower() not in STOP and re.search(r'[\w\u4e00-\u9fff]', t)
-    ]
+    text = text.casefold()
+    terms = [t.strip() for t in jieba.cut_for_search(text) if len(t.strip()) >= 2
+             and t not in STOP and re.search(r'\w', t)]
+    terms.extend(re.findall(r'[a-z][a-z0-9]+', text))
+    for alias, canonical in [('人工智能', 'ai'), ('提示词', 'prompt'), ('大语言模型', 'llm'),
+                             ('检索增强生成', 'rag'), ('接口', 'api')]:
+        if alias in text:
+            terms.append(canonical)
+        if re.search(r'(?<![a-z])' + canonical + r'(?![a-z])', text):
+            terms.append(alias)
+    return list(dict.fromkeys(terms))[:40]
 
 
 def _safe_group_slug(group_id):
-    return re.sub(r'[^A-Za-z0-9_-]+', '_', str(group_id or 'default')).strip('_')[:40] or 'default'
+    gid = str(group_id or 'default')
+    if re.fullmatch('[a-z0-9_-]{1,40}', gid):
+        return gid
+    return 'group-' + hashlib.sha256(gid.encode()).hexdigest()
 
 
 def resolve_dirs():
@@ -63,7 +73,7 @@ def _should_skip(path: Path):
     name = path.name
     if not name.lower().endswith('.md'):
         return True
-    if name.lower() in ('readme.md', 'index.md'):
+    if name.lower() in ('readme.md', 'index.md', 'memory.md', 'members.md', 'rules.md'):
         return True
     if name.startswith('模板-') or 'Routine提示词' in name:
         return True
@@ -73,8 +83,8 @@ def _should_skip(path: Path):
 def _is_within_root(path: Path, root: Path):
     try:
         resolved = path.resolve()
-        return resolved.is_file() and resolved.is_relative_to(root.resolve()) and resolved.stat().st_size <= MAX_DOC_BYTES
-    except OSError:
+        return resolved == path.absolute() and resolved.is_file() and resolved.is_relative_to(root.resolve()) and resolved.stat().st_size <= MAX_DOC_BYTES
+    except (OSError, RuntimeError):
         return False
 
 
@@ -102,6 +112,8 @@ def _iter_docs(group_id=None, include_all_daily=False):
             if _should_skip(p) or not _is_within_root(p, root):
                 continue
             rel = str(p.relative_to(root)).replace('\\', '/')
+            if any(part.casefold() in ('03-私密', 'private', '.git') for part in p.relative_to(root).parts):
+                continue
             if not include_all_daily and not _daily_allowed_for_group(rel, group_id):
                 continue
             weight, category = _weight_for(rel, kind)
@@ -109,31 +121,48 @@ def _iter_docs(group_id=None, include_all_daily=False):
     return primary, extras, docs
 
 
-def _split_sections(path: Path, rel: str, weight: float, category: str):
+def _read_doc(path):
     try:
-        raw = path.read_text('utf-8', errors='replace')
-    except OSError:
-        return []
+        mtime = path.stat().st_mtime
+        with path.open('rb') as f:
+            data = f.read(MAX_DOC_BYTES + 1)
+        if len(data) > MAX_DOC_BYTES:
+            return '', 0
+        if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+            return data.decode('utf-16'), mtime
+        if b'\x00' in data:
+            return '', 0
+        try:
+            return data.decode('utf-8-sig'), mtime
+        except UnicodeError:
+            return data.decode('gb18030'), mtime
+    except (OSError, UnicodeError):
+        return '', 0
+
+
+def _split_sections(path: Path, rel: str, weight: float, category: str):
+    raw, mtime = _read_doc(path)
     parts = re.split(r'(?m)^(?=#{2,3}\s+)', raw)
     doc_title = path.stem
     m = re.search(r'(?m)^#\s+(.+)$', raw)
     if m:
-        doc_title = m.group(1).strip()
+        doc_title = m.group(1).strip()[:120]
     chunks = []
     for part in parts:
         body = part.strip()
-        if len(body) < 25:
+        if len(body) < 3 or (body.startswith('#') and '\n' not in body):
             continue
         first_line = body.splitlines()[0].lstrip('#').strip()
-        heading = first_line if body.startswith('#') else doc_title
-        chunks.append({
-            'source': f'{doc_title} / {heading}' if heading != doc_title else doc_title,
-            'rel': rel,
-            'category': category,
-            'weight': weight,
-            'text': body[:1800],
-            'mtime': path.stat().st_mtime,
-        })
+        heading = first_line[:120] if body.startswith('#') else doc_title
+        for offset in range(0, len(body), 1700):
+            chunks.append({
+                'source': f'{doc_title} / {heading}' if heading != doc_title else doc_title,
+                'rel': rel,
+                'category': category,
+                'weight': weight,
+                'text': body[offset:offset+1800],
+                'mtime': mtime,
+            })
     return chunks
 
 
@@ -155,7 +184,7 @@ def status():
 def search(query, group_id=None, limit=5, max_chars=6500):
     """Retrieve top weighted Markdown sections relevant to query (group-isolated for daily summaries)."""
     q = str(query or '').strip()
-    if not q:
+    if not q or max_chars <= 0:
         return [], ''
     terms = list(dict.fromkeys(_tokenize(q)))
     if not terms:
@@ -189,8 +218,10 @@ def search(query, group_id=None, limit=5, max_chars=6500):
         if len(picked) >= limit:
             break
         block = f"【{ch['category']}｜{ch['source']}】\n{ch['text']}"
-        if used_chars + len(block) > max_chars and picked:
-            continue
+        remaining = max_chars - used_chars - (7 if picked else 0)
+        if remaining <= 0:
+            break
+        block = block[:remaining]
         picked.append({
             'source': ch['source'],
             'category': ch['category'],
@@ -198,7 +229,7 @@ def search(query, group_id=None, limit=5, max_chars=6500):
             'score': round(sc, 2),
         })
         parts.append(block)
-        used_chars += len(block)
+        used_chars += len(block) + (7 if len(parts) > 1 else 0)
     return picked, '\n\n---\n\n'.join(parts)
 
 
@@ -209,14 +240,14 @@ def recent_frontier(days=3, max_chars=3600):
     if not inbox.is_dir():
         return ''
     cutoff = (datetime.now() - timedelta(days=days)).timestamp()
-    files = [
-        p for p in inbox.glob('*.md')
-        if not _should_skip(p) and _is_within_root(p, inbox) and p.stat().st_mtime >= cutoff
-    ]
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    files = []
+    for p in inbox.glob('*.md'):
+        if not _should_skip(p) and _is_within_root(p, primary):
+            txt, mtime = _read_doc(p)
+            if mtime >= cutoff:
+                files.append((mtime, p, txt[:1600]))
     parts, total = [], 0
-    for p in files[:4]:
-        txt = p.read_text('utf-8', errors='replace').strip()
+    for _, p, txt in sorted(files, reverse=True)[:4]:
         if not txt:
             continue
         snippet = f"【前沿素材：{p.stem}】\n{txt[:1600]}"

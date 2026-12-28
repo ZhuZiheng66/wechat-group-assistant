@@ -1,15 +1,15 @@
 r"""主号纯只读采矿脚本（物理隔离：不含任何发送/点击/Hook代码）。
 
 用途：
-  仅以只读快照方式读取主号指定的高质量外部 AI 群（如 AI交流群、Claude小分队等），
+  仅以只读快照方式读取主号指定的外部交流群，
   提取最近 N 天的新鲜讨论/链接，输出到本机 private/main_mine/（绝不上传原文）；
   可选加 --summarize 先在本地强正则脱敏，再调已配置模型提炼成【纯干货 Markdown】，
-  自动投递到云盘「群知识库/10-前沿素材收件箱/」，供暗影精灵小号答疑与暖群使用。
+  自动投递到知识库「10-前沿素材收件箱/」，供群助手答疑与暖群参考。
 
 示例：
   .\.venv\Scripts\python.exe scripts/main_account_readonly_mine.py --days 3 --list
-  .\.venv\Scripts\python.exe scripts/main_account_readonly_mine.py --days 3 --groups "AI交流群" "token 重置狂蹬&AI交流"
-  .\.venv\Scripts\python.exe scripts/main_account_readonly_mine.py --days 3 --groups "AI交流群" --summarize
+  .\.venv\Scripts\python.exe scripts/main_account_readonly_mine.py --days 3 --groups "技术交流群" "开源讨论群"
+  .\.venv\Scripts\python.exe scripts/main_account_readonly_mine.py --days 3 --groups "技术交流群" --summarize
 """
 import argparse
 import datetime

@@ -112,7 +112,7 @@ def test_ai_planner_recent_180_continuous_and_excludes_old_noise(monkeypatch):
             return '{"mode":"recent","count":180,"use_kb":false,"use_web":false}'
         return '已为你总结最近 180 条消息'
     monkeypatch.setattr(core, 'llm', fake_llm)
-    res = core.answer('demo', '@助手\u2005总结一下最近180条新消息', sender='ZQH', before_ts=ask_ts, exclude_id=ask_id)
+    res = core.answer('demo', '@助手\u2005总结一下最近180条新消息', sender='群友A', before_ts=ask_ts, exclude_id=ask_id)
     assert res['plan']['mode'] == 'recent' and res['plan']['count'] == 180
     assert res['retrieved'] == 180
     assert res['kb_hits'] == []

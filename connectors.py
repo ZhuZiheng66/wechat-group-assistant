@@ -1,7 +1,6 @@
 """Read-only adapter for pinned WeChatDataAnalysis API; outgoing transport is fail-closed."""
 import json
 import threading
-import time
 from urllib.parse import urlparse
 import requests
 import core
@@ -15,8 +14,8 @@ def wda(path, **params):
         raise ValueError('历史数据服务必须运行在本机')
     if cfg['account']: params['account']=cfg['account']
     try:
-        r=requests.get(url+path, params=params,timeout=(3,60))
-        if not r.ok: raise ValueError(f'历史数据接口 HTTP {r.status_code}')
+        r=requests.get(url+path, params=params,timeout=(3,60),allow_redirects=False)
+        if r.is_redirect or not r.ok: raise ValueError(f'历史数据接口 HTTP {r.status_code}')
         data=r.json()
         if data.get('status')=='error': raise ValueError('历史数据服务未就绪：请先在数据工具中加载微信账号')
         return data
@@ -48,7 +47,7 @@ def sync_group(gid, full=False, quiet=False):
         import local_source
         if local_source.available():
             result=local_source.read_group(g)
-            new_ids=core.ingest(gid,result['rows'],enqueue=bool(not full and g['live_after']))
+            new_ids=core.ingest(gid,result['rows'],trusted_source=True,enqueue=bool(not full and g['live_after']))
             with core.db() as c:
                 c.execute('UPDATE groups SET remote_id=?,synced_at=?,sync_error=NULL WHERE id=?',
                           (result['remote_id'],core.now().isoformat(),gid))
@@ -64,59 +63,139 @@ def sync_group(gid, full=False, quiet=False):
             with core.db() as c: c.execute('UPDATE groups SET remote_id=? WHERE id=?',(remote,gid))
         offset=0; count=0; new_ids=[]; completed=False
         for _ in range(400):
+            from supervisor import SUPERVISOR
+            SUPERVISOR.progress()
             batch=wda('/api/chat/messages',username=remote,limit=500,offset=offset,order='desc').get('messages',[])
             rows=[normalize(m) for m in batch]
-            added=core.ingest(gid,[m for m in rows if m],enqueue=bool(not full and g['live_after']))
+            added=core.ingest(gid,[m for m in rows if m],trusted_source=True,enqueue=bool(not full and g['live_after']))
             new_ids+=added; count+=len(added); offset+=len(batch)
             if not batch or len(batch)<500 or (not full and latest and min(m['createTime'] for m in batch)<latest-600):
                 completed=True; break
         if not completed: raise ValueError('达到单次 20 万条同步上限；本次已保存的记录仍保留，历史完整性尚未验证')
         with core.db() as c:
             c.execute('UPDATE groups SET synced_at=?,sync_error=NULL WHERE id=?',(core.now().isoformat(),gid))
-        core.event(f'{g["name"]}：同步新增 {count} 条文本/链接记录')
+        if count or not quiet:
+            core.event(f'{g["name"]}：同步新增 {count} 条文本/链接记录')
         return dict(added=count)
     except Exception as exc:
         with core.db() as c: c.execute('UPDATE groups SET sync_error=? WHERE id=?',(str(exc),gid))
         raise
     finally: SYNC_LOCK.release()
 
-def process_incoming(mid):
+def _strip_leading_mention(text):
+    import re
+    return re.sub(r'^(?:@[^\u2005\n]+\u2005\s*)+', '', str(text or '')).strip()
+
+
+def process_incoming(mid, now_ts=None):
     cfg=core.config()
-    if cfg['paused'] or not cfg['bot_id']: return
+    if cfg['paused'] or not cfg['bot_id']: return None
+    cur_ts=int(now_ts if now_ts is not None else core.now().timestamp())
+    merged_rows=[]
     with core.db() as c:
-        row=c.execute('SELECT m.*,g.enabled,g.reply_enabled,g.live_after FROM messages m JOIN groups g ON g.id=m.group_id WHERE m.id=?',(mid,)).fetchone()
-        if not row: return
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute('SELECT m.*,g.enabled,g.reply_enabled,g.live_after,COALESCE(g.aggregate_window_sec,0) AS aggregate_window_sec FROM messages m JOIN groups g ON g.id=m.group_id WHERE m.id=?',(mid,)).fetchone()
+        if not row: return None
         r=dict(row)
-        if not r['enabled'] or not r['reply_enabled'] or r['is_self'] or r['sender_id']==cfg['bot_id']: return
-        if r['ts']<=r['live_after'] or r['ts']<int(core.now().timestamp())-600: return
-        if cfg['bot_id'] not in json.loads(r['mentions']): return
-        if not c.execute('INSERT OR IGNORE INTO inbox VALUES (?, ?, NULL)',(mid,'processing')).rowcount: return
+        if not r['enabled'] or not r['reply_enabled'] or r['is_self'] or r['sender_id']==cfg['bot_id']: return None
+        if r['ts']<=r['live_after'] or r['ts']<cur_ts-600: return None
+        if cfg['bot_id'] not in json.loads(r['mentions']): return None
+
+        window=max(0, min(int(r.get('aggregate_window_sec') or 0), 120))
+        if window>0 and r.get('sender_id'):
+            max_span=window*2
+            existing=c.execute('SELECT state FROM inbox WHERE message_id=?',(mid,)).fetchone()
+            if existing and existing['state']!='aggregating':
+                return existing['state']
+            # If an earlier anchor from the same immutable sender_id is currently aggregating, merge into it.
+            anchor=c.execute('''SELECT m.id,m.ts FROM inbox i JOIN messages m ON m.id=i.message_id
+                WHERE i.state='aggregating' AND m.group_id=? AND m.sender_id=? AND m.id!=?
+                AND m.ts<=? AND ?-m.ts<=? ORDER BY m.ts ASC, m.rowid ASC LIMIT 1''',
+                (r['group_id'],r['sender_id'],mid,r['ts'],r['ts'],max_span)).fetchone()
+            if anchor:
+                c.execute("INSERT OR REPLACE INTO inbox(message_id,state,error) VALUES (?,?,?)",
+                          (mid,'merged','merged_into:'+anchor['id']))
+                new_deadline=min(int(r['ts'])+window, int(anchor['ts'])+max_span)
+                c.execute("UPDATE incoming_jobs SET ready_at=MAX(COALESCE(ready_at,0),?) WHERE message_id=? AND state='queued'",
+                          (new_deadline,anchor['id']))
+                return 'merged'
+
+            # Anchor message: check whether more messages from the same sender are still within the debounce window.
+            batch=c.execute('''SELECT * FROM messages WHERE group_id=? AND sender_id=? AND is_self=0
+                AND ts>=? AND ts<=? ORDER BY ts ASC, rowid ASC''',
+                (r['group_id'],r['sender_id'],r['ts'],r['ts']+max_span)).fetchall()
+            latest_ts=max((int(x['ts']) for x in batch), default=int(r['ts']))
+            deadline=min(latest_ts+window, int(r['ts'])+max_span)
+            if cur_ts<deadline:
+                c.execute("INSERT OR IGNORE INTO inbox(message_id,state,error) VALUES (?,?,NULL)",(mid,'aggregating'))
+                c.execute('''INSERT INTO incoming_jobs(message_id,state,created,ready_at) VALUES (?,'queued',?,?)
+                    ON CONFLICT(message_id) DO UPDATE SET state='queued', ready_at=excluded.ready_at''',
+                    (mid,core.now().isoformat(),deadline))
+                return 'aggregating'
+
+            # Window elapsed: atomically transition anchor into processing and claim sibling messages.
+            if existing and existing['state']=='aggregating':
+                if not c.execute("UPDATE inbox SET state='processing' WHERE message_id=? AND state='aggregating'",(mid,)).rowcount:
+                    return None
+            else:
+                if not c.execute('INSERT OR IGNORE INTO inbox VALUES (?, ?, NULL)',(mid,'processing')).rowcount:
+                    return None
+            merged_rows=[dict(x) for x in batch if int(x['ts'])<=deadline]
+            for x in merged_rows:
+                if x['id']==mid: continue
+                if cfg['bot_id'] in json.loads(x['mentions'] or '[]'):
+                    c.execute("INSERT OR IGNORE INTO inbox(message_id,state,error) VALUES (?,?,?)",
+                              (x['id'],'merged','merged_into:'+mid))
+        else:
+            if not c.execute('INSERT OR IGNORE INTO inbox VALUES (?, ?, NULL)',(mid,'processing')).rowcount: return None
+
         recent=c.execute("SELECT count(*) FROM outbox WHERE group_id=? AND created>?",(r['group_id'],(core.now()-core.timedelta(minutes=1)).isoformat())).fetchone()[0]
         if recent>=3:
-            c.execute("UPDATE inbox SET state='rate_limited' WHERE message_id=?",(mid,)); return
+            c.execute("UPDATE inbox SET state='rate_limited' WHERE message_id=?",(mid,)); return 'rate_limited'
+
+    if merged_rows:
+        parts=[]
+        for x in merged_rows:
+            cleaned=_strip_leading_mention(x['text'])
+            if cleaned: parts.append(cleaned)
+        combined_text='\n'.join(parts) if parts else r['text']
+        batch_ids=[x['id'] for x in merged_rows]
+        max_ts=max(int(x['ts']) for x in merged_rows)
+        img_window=max(90, int(r.get('aggregate_window_sec') or 0)*2+30)
+    else:
+        combined_text=r['text']
+        batch_ids=[mid]
+        max_ts=int(r['ts'])
+        img_window=90
+
     try:
+        quote=None
         with core.db() as c:
-            quote=c.execute('SELECT * FROM message_quotes WHERE message_id=?',(mid,)).fetchone()
+            for qmid in batch_ids:
+                qrow=c.execute('SELECT * FROM message_quotes WHERE message_id=?',(qmid,)).fetchone()
+                if qrow and qrow['quote_kind']==3:
+                    quote=qrow
+                    break
         if quote and quote['quote_kind']==3:
             import quoted_images
             try:
                 picture=quoted_images.load(r['group_id'],quote['quote_id'])
-                result=core.answer(r['group_id'],r['text'],image=picture,sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])['answer']
+                result=core.answer(r['group_id'],combined_text,image=picture,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])['answer']
             except ValueError as exc:
                 result='暂时没能读取这张引用图片：'+str(exc)
         else:
-            wants_image=any(k in r['text'] for k in ('图','截图','照片','画面','报错','上面','这张','帮看','看看','界面'))
+            wants_image=any(k in combined_text for k in ('图','截图','照片','画面','报错','上面','这张','帮看','看看','界面'))
             recent_pic=None
-            if wants_image and r['sender_id']:
+            if (wants_image or len(merged_rows)>1) and r['sender_id']:
                 import quoted_images
-                recent_pic=quoted_images.load_recent_by_sender(r['group_id'],r['sender_id'],r['ts'],window_sec=90)
+                recent_pic=quoted_images.load_recent_by_sender(r['group_id'],r['sender_id'],max_ts,window_sec=img_window)
             if recent_pic:
                 try:
-                    response=core.answer(r['group_id'],r['text'],image=recent_pic,sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])
+                    response=core.answer(r['group_id'],combined_text,image=recent_pic,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])
                 except ValueError:
-                    response=core.answer(r['group_id'],r['text'],sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])
+                    response=core.answer(r['group_id'],combined_text,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])
             else:
-                response=core.answer(r['group_id'],r['text'],sender=r['sender'],before_ts=r['ts'],exclude_id=r['id'])
+                response=core.answer(r['group_id'],combined_text,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])
             result=response['answer']
         result=core.wechat_plain_text(core.clean_reply(result))
         if len(result)>1750:
@@ -125,10 +204,12 @@ def process_incoming(mid):
             c.execute('INSERT OR IGNORE INTO outbox(group_id,content,kind,ref,created) VALUES (?,?,?,?,?)',
                       (r['group_id'],result,'answer',mid,core.now().isoformat()))
             c.execute("UPDATE inbox SET state='draft' WHERE message_id=?",(mid,))
-        core.event('已生成 @答疑并进入发送队列')
+        core.event('已生成 @答疑并进入发送队列'+(f'（已聚合 {len(merged_rows)} 条连发消息）' if len(merged_rows)>1 else ''))
+        return 'draft'
     except Exception as e:
         with core.db() as c: c.execute("UPDATE inbox SET state='failed',error=? WHERE message_id=?",(str(e),mid))
         core.event('答疑生成失败：'+str(e),'error')
+        return 'failed'
 
 def scheduler_tick(reference=None):
     cfg=core.config(); n=reference or core.now()
@@ -136,10 +217,8 @@ def scheduler_tick(reference=None):
     with core.db() as c:
         groups=[dict(x) for x in c.execute('SELECT * FROM groups WHERE enabled=1')]
     for g in groups:
-        import message_events
-        if cfg['sync_enabled'] and not message_events.STATUS['running']:
-            try: sync_group(g['id'])
-            except Exception as e: core.event(str(e),'error')
+        from supervisor import SUPERVISOR
+        SUPERVISOR.progress()
         if n.weekday()==cfg['weekly_day'] and n.strftime('%H:%M')>=cfg['weekly_time']:
             a,b=core.time_range('上周',n)
             with core.db() as c:
@@ -190,21 +269,58 @@ def scheduler_tick(reference=None):
                             core.event(g['name']+'：今日冷场暖群已生成（仅预览，未发群）')
                 except Exception as e: core.event('暖群生成失败：'+str(e),'error')
 
-def start_scheduler():
+def register_standalone_jobs():
+    import codex_watch
+    import task_scheduler
+
+    def _watch_enabled():
+        c = core.config()
+        return (not c.get('paused')) and bool(c.get('codex_watch_enabled'))
+
+    def _watch_schedule():
+        c = core.config()
+        return (
+            int(c.get('codex_watch_interval_sec', 300) or 300),
+            str(c.get('codex_watch_cron', '') or '').strip(),
+            int(c.get('codex_watch_jitter_sec', 20) or 0),
+        )
+
+    task_scheduler.SCHEDULER.register(
+        'codex_reset_watch',
+        codex_watch.check_once,
+        interval_sec=300,
+        jitter_sec=20,
+        max_failures=5,
+        enabled_fn=_watch_enabled,
+        schedule_fn=_watch_schedule,
+    )
+    return task_scheduler.SCHEDULER
+
+
+def recover_delivery():
+    import send_guard
     with core.db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        for row in c.execute("SELECT * FROM outbox WHERE status='sending'"):
+            send_guard.record_send(row['group_id'], row['content'], 'uncertain', kind=row['kind'],
+                                   ref=row['ref'], outbox_id=row['id'], conn=c)
         c.execute("UPDATE outbox SET status='uncertain',error='程序曾在发送途中退出，须人工核对，禁止自动重试' WHERE status='sending'")
+
+
+def start_scheduler():
+    recover_delivery()
     import message_events
     message_events.start()
-    def loop():
-        while True:
-            try: scheduler_tick()
-            except Exception: core.event('后台任务异常，详见连接状态','error')
-            time.sleep(60)
-    threading.Thread(target=loop,daemon=True).start()
-    def send_loop():
-        import transport
-        while True:
-            try: transport.deliver_pending()
-            except Exception as exc: core.event('发送工作线程：'+type(exc).__name__,'error')
-            time.sleep(5)
-    threading.Thread(target=send_loop,daemon=True).start()
+    register_standalone_jobs().start(poll_sec=10)
+    from supervisor import SUPERVISOR
+    import transport
+    def refresh_memory():
+        import group_memory
+        if not core.config()['paused']:
+            with core.db() as c:
+                c.execute('PRAGMA query_only=ON')
+                group_memory.refresh(c, core.DATA, int(core.now().timestamp()))
+
+    SUPERVISOR.add('group-memory', refresh_memory, 60, 180)
+    SUPERVISOR.add('reports', scheduler_tick, 60, 1200)
+    SUPERVISOR.add('delivery', transport.deliver_pending, 5, 180)

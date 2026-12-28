@@ -85,8 +85,7 @@ def parse_message_row(row_dict, names_by_id, name_map, own_id, is_group):
 
     if is_group and ':\n' in body:
         prefix, rem = body.split(':\n', 1)
-        if prefix == sender_id or prefix.startswith('wxid_') or len(prefix) <= 32 and ' ' not in prefix:
-            sender_id = prefix
+        if sender_id and prefix == sender_id:
             body = rem
 
     # On 1v1 chats, real_sender_id often resolves directly to own or peer
