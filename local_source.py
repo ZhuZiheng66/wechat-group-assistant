@@ -17,7 +17,10 @@ import core
 from vault import crypt
 
 sys.path.insert(0,str(core.ROOT/'vendor/WeChatDataAnalysis/src'))
-from wechat_decrypt_tool.wechat_decrypt import WeChatDatabaseDecryptor
+try:
+    from wechat_decrypt_tool.wechat_decrypt import WeChatDatabaseDecryptor
+except ImportError:
+    WeChatDatabaseDecryptor = None
 
 def available():
     return (core.DATA/'local-source.json').exists() and (core.DATA/'wechat-key.dpapi').exists()
@@ -32,6 +35,8 @@ def decode(value):
 
 @contextmanager
 def snapshot(src):
+    if WeChatDatabaseDecryptor is None:
+        raise ValueError('未找到本地解密组件 vendor/WeChatDataAnalysis，请先运行 setup.ps1')
     key=crypt((core.DATA/'wechat-key.dpapi').read_bytes(),True).decode()
     with tempfile.TemporaryDirectory(prefix='read-',dir=core.DATA) as td:
         out=Path(td)/src.name
@@ -77,8 +82,8 @@ def read_group(group):
                 sender_id=names.get(r['real_sender_id'],'')
                 if ':\n' in body:
                     prefix,remaining=body.split(':\n',1)
-                    if prefix==sender_id or prefix.startswith('wxid_'):
-                        sender_id=prefix;body=remaining
+                    if sender_id and prefix==sender_id:
+                        body=remaining
                 source=decode(r.get('source'))
                 mentions=[]
                 if source.strip().startswith('<'):

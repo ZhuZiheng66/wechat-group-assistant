@@ -2,6 +2,13 @@ import core
 import transport
 import pytest
 
+def test_no_alt_key_usage_in_transport():
+    # Guardrail: user maps Alt keys to voice input, so transport must never press Alt.
+    from pathlib import Path
+    src = Path(transport.__file__).read_text('utf-8').lower()
+    assert "'alt'" not in src and '"alt"' not in src and '0x12' not in src
+
+
 def test_title_exact_and_member_count():
     assert transport.title_matches('示例群(9)','示例群')
     assert not transport.title_matches('示例社区 内部群(9)','示例群')
