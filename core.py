@@ -145,6 +145,30 @@ def init_db():
             c.execute('ALTER TABLE incoming_jobs ADD COLUMN ready_at INTEGER DEFAULT 0')
         c.execute("CREATE INDEX IF NOT EXISTS jobs_ready ON incoming_jobs(state,ready_at,created)")
         c.execute("INSERT OR IGNORE INTO groups(id,name) VALUES ('demo','示例群')")
+        disable_unused_placeholder_group(c)
+
+
+def disable_unused_placeholder_group(conn=None):
+    """Disable the untouched default 'demo' placeholder once a real group is bound/synced."""
+    def _run(c):
+        has_real = c.execute(
+            "SELECT 1 FROM groups WHERE id!='demo' AND enabled=1 "
+            "AND (COALESCE(remote_id,'')!='' OR synced_at IS NOT NULL) LIMIT 1"
+        ).fetchone()
+        if not has_real:
+            return False
+        cur = c.execute(
+            "UPDATE groups SET enabled=0, sync_error=NULL "
+            "WHERE id='demo' AND name='示例群' AND COALESCE(remote_id,'')='' "
+            "AND synced_at IS NULL AND enabled=1 "
+            "AND NOT EXISTS (SELECT 1 FROM messages WHERE group_id='demo')"
+        )
+        return cur.rowcount > 0
+
+    if conn is not None:
+        return _run(conn)
+    with db() as c:
+        return _run(c)
 
 def event(text, level='info'):
     with db() as c:

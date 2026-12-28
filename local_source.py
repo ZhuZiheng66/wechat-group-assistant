@@ -8,6 +8,7 @@ import logging
 import sqlite3
 import sys
 import tempfile
+import time
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,17 +35,26 @@ def decode(value):
     return raw.decode('utf8',errors='replace')
 
 @contextmanager
-def snapshot(src):
+def snapshot(src, retries=2, retry_delay=0.35):
     if WeChatDatabaseDecryptor is None:
         raise ValueError('未找到本地解密组件 vendor/WeChatDataAnalysis，请先运行 setup.ps1')
     key=crypt((core.DATA/'wechat-key.dpapi').read_bytes(),True).decode()
     with tempfile.TemporaryDirectory(prefix='read-',dir=core.DATA) as td:
         out=Path(td)/src.name
-        reader=WeChatDatabaseDecryptor(key)
-        ok=reader.decrypt_database(str(src),str(out))
-        if not ok: raise ValueError('本地数据库快照校验失败；未导入不完整记录')
-        if reader.last_result.get('source_changed_during_read'):
-            raise ValueError('读取时微信数据库发生变化，请稍后重新同步')
+        for attempt in range(retries + 1):
+            if out.exists():
+                out.unlink()
+            reader=WeChatDatabaseDecryptor(key)
+            ok=reader.decrypt_database(str(src),str(out))
+            changed=bool((getattr(reader, 'last_result', None) or {}).get('source_changed_during_read'))
+            if changed:
+                if attempt < retries:
+                    time.sleep(retry_delay)
+                    continue
+                raise ValueError('读取时微信数据库发生变化，请稍后重新同步')
+            if not ok:
+                raise ValueError('本地数据库快照校验失败；未导入不完整记录')
+            break
         conn=sqlite3.connect(f'file:{out.as_posix()}?mode=ro',uri=True)
         conn.row_factory=sqlite3.Row
         try: yield conn

@@ -43,6 +43,7 @@ def reconcile():
     if cfg['paused'] or not cfg['sync_enabled']:
         return
     with core.db() as c:
+        core.disable_unused_placeholder_group(c)
         groups = [r['id'] for r in c.execute('SELECT id FROM groups WHERE enabled=1')]
     errors=[]
     for gid in groups:
