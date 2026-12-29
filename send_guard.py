@@ -15,6 +15,7 @@ SOURCE_BY_KIND = {
     'warmup_auto': 'warmup_auto',
     'warmup_manual': 'warmup_manual',
     'codex_watch': 'codex_reset_watch',
+    'ai_radar': 'ai_radar_brief',
 }
 
 

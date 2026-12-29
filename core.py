@@ -32,7 +32,13 @@ DEFAULTS = dict(base_url='https://api.example.com/v1', model='', paused=True,
                 codex_watch_jitter_sec=20,
                 codex_watch_status_url='https://status.openai.com/api/v2/summary.json',
                 codex_watch_feed_urls=[], codex_watch_probe_cmd='',
-                codex_watch_probe_jump_pct=35, codex_watch_group_ids=[])
+                codex_watch_probe_jump_pct=35, codex_watch_group_ids=[],
+                kb_auto_enabled=True, kb_auto_dir='',
+                kb_auto_interval_sec=21600, kb_auto_min_messages=12,
+                ai_radar_enabled=True, ai_radar_auto_send=False,
+                ai_radar_interval_sec=172800, ai_radar_cron='',
+                ai_radar_jitter_sec=120, ai_radar_queries=[],
+                ai_radar_group_ids=[], ai_radar_max_items=4)
 
 def now():
     return datetime.now(TZ)
@@ -135,6 +141,23 @@ def init_db():
         CREATE TABLE IF NOT EXISTS watch_probe_state(probe_key TEXT PRIMARY KEY,
           remaining_pct REAL, reset_at TEXT DEFAULT '', raw_json TEXT DEFAULT '{}',
           updated_ts INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS kb_distill_runs(group_id TEXT PRIMARY KEY REFERENCES groups(id),
+          last_dream_ts INTEGER NOT NULL DEFAULT 0, last_msg_ts INTEGER NOT NULL DEFAULT 0,
+          last_run_ts INTEGER NOT NULL DEFAULT 0, last_run_at TEXT DEFAULT '',
+          doc_count INTEGER NOT NULL DEFAULT 0, last_summary TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS kb_auto_entries(id TEXT PRIMARY KEY,
+          group_id TEXT NOT NULL REFERENCES groups(id), topic_slug TEXT NOT NULL,
+          module TEXT NOT NULL, title TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '',
+          summary TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+          content_hash TEXT NOT NULL, source_range TEXT DEFAULT '',
+          updated TEXT NOT NULL, updated_ts INTEGER NOT NULL, file_path TEXT DEFAULT '');
+        CREATE INDEX IF NOT EXISTS kb_auto_group_slug ON kb_auto_entries(group_id, topic_slug);
+        CREATE TABLE IF NOT EXISTS ai_radar_briefs(id TEXT PRIMARY KEY,
+          brief_key TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
+          items_json TEXT NOT NULL DEFAULT '[]', sources_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'preview', guard_status TEXT DEFAULT '',
+          guard_reason TEXT DEFAULT '', created_ts INTEGER NOT NULL, created TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS ai_radar_key_ts ON ai_radar_briefs(brief_key, created_ts);
         ''')
         c.executescript(group_memory.SCHEMA)
         group_cols = {r[1] for r in c.execute('PRAGMA table_info(groups)').fetchall()}

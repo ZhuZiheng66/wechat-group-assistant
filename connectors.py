@@ -271,6 +271,8 @@ def scheduler_tick(reference=None):
 
 def register_standalone_jobs():
     import codex_watch
+    import knowledge_distill
+    import ai_radar
     import task_scheduler
 
     def _watch_enabled():
@@ -293,6 +295,50 @@ def register_standalone_jobs():
         max_failures=5,
         enabled_fn=_watch_enabled,
         schedule_fn=_watch_schedule,
+    )
+
+    def _kb_auto_enabled():
+        c = core.config()
+        return (not c.get('paused')) and bool(c.get('kb_auto_enabled', True))
+
+    def _kb_auto_schedule():
+        c = core.config()
+        return (
+            int(c.get('kb_auto_interval_sec', 21600) or 21600),
+            '',
+            60,
+        )
+
+    task_scheduler.SCHEDULER.register(
+        'kb_auto_distill',
+        knowledge_distill.distill_all,
+        interval_sec=21600,
+        jitter_sec=60,
+        max_failures=5,
+        enabled_fn=_kb_auto_enabled,
+        schedule_fn=_kb_auto_schedule,
+    )
+
+    def _ai_radar_enabled():
+        c = core.config()
+        return (not c.get('paused')) and bool(c.get('ai_radar_enabled', True))
+
+    def _ai_radar_schedule():
+        c = core.config()
+        return (
+            int(c.get('ai_radar_interval_sec', 172800) or 172800),
+            str(c.get('ai_radar_cron', '') or '').strip(),
+            int(c.get('ai_radar_jitter_sec', 120) or 0),
+        )
+
+    task_scheduler.SCHEDULER.register(
+        'ai_tool_radar',
+        ai_radar.generate_once,
+        interval_sec=172800,
+        jitter_sec=120,
+        max_failures=5,
+        enabled_fn=_ai_radar_enabled,
+        schedule_fn=_ai_radar_schedule,
     )
     return task_scheduler.SCHEDULER
 

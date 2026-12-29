@@ -40,6 +40,19 @@ def _safe_group_slug(group_id):
     return 'group-' + hashlib.sha256(gid.encode()).hexdigest()
 
 
+def resolve_auto_dir():
+    """Return local auto-distilled knowledge directory if it exists (defaults to private/knowledge_auto/)."""
+    cfg_dir = str(core.config().get('kb_auto_dir') or '').strip()
+    if cfg_dir:
+        p = Path(cfg_dir)
+        if '..' in p.parts:
+            return None
+        candidate = p.resolve() if p.is_absolute() else (core.ROOT / p).resolve()
+    else:
+        candidate = (core.DATA / 'knowledge_auto').resolve()
+    return candidate if candidate.is_dir() else None
+
+
 def resolve_dirs():
     """Return active (primary_kb_dir, extra_dirs) with automatic local fallback."""
     cfg_dir = str(core.config().get('kb_dir') or '').strip()
@@ -56,6 +69,8 @@ def resolve_dirs():
 
 def _weight_for(rel_path, root_kind):
     rel = rel_path.replace('\\', '/')
+    if root_kind == 'auto_distill':
+        return 1.35, '群聊自动沉淀知识'
     if root_kind == 'obsidian':
         return 1.25, '群主公开笔记'
     if '08-我的原创攻略' in rel:
@@ -101,9 +116,22 @@ def _daily_allowed_for_group(rel: str, group_id):
     return parts[1] == _safe_group_slug(group_id)
 
 
+def _auto_allowed_for_group(rel: str, group_id):
+    """Auto-distilled files under <auto_dir>/<group_slug>/*.md are isolated per group."""
+    parts = rel.replace('\\', '/').split('/')
+    if len(parts) <= 1:
+        return True
+    if group_id is None:
+        return False
+    return parts[0] == _safe_group_slug(group_id)
+
+
 def _iter_docs(group_id=None, include_all_daily=False):
     primary, extras = resolve_dirs()
     roots = [(primary, 'kb')] + [(d, 'obsidian') for d in extras]
+    auto_dir = resolve_auto_dir()
+    if auto_dir is not None and auto_dir != primary and auto_dir not in extras:
+        roots.append((auto_dir, 'auto_distill'))
     docs = []
     for root, kind in roots:
         if not root.is_dir():
@@ -114,8 +142,12 @@ def _iter_docs(group_id=None, include_all_daily=False):
             rel = str(p.relative_to(root)).replace('\\', '/')
             if any(part.casefold() in ('03-私密', 'private', '.git') for part in p.relative_to(root).parts):
                 continue
-            if not include_all_daily and not _daily_allowed_for_group(rel, group_id):
-                continue
+            if not include_all_daily:
+                if kind == 'auto_distill':
+                    if not _auto_allowed_for_group(rel, group_id):
+                        continue
+                elif not _daily_allowed_for_group(rel, group_id):
+                    continue
             weight, category = _weight_for(rel, kind)
             docs.append((p, rel, weight, category))
     return primary, extras, docs
@@ -140,11 +172,29 @@ def _read_doc(path):
         return '', 0
 
 
+def _parse_rag_header(raw: str):
+    """Parse optional 4-line lightweight RAG YAML frontmatter (module/tags/updated/summary)."""
+    m = re.match(r'\A---\r?\n([\s\S]*?)\r?\n---\r?\n*', raw)
+    if not m:
+        return {}, raw
+    meta = {}
+    for line in m.group(1).splitlines():
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        k = k.strip().lower()
+        if k in ('module', 'tags', 'updated', 'summary'):
+            meta[k] = v.strip()
+    return meta, raw[m.end():]
+
+
 def _split_sections(path: Path, rel: str, weight: float, category: str):
     raw, mtime = _read_doc(path)
-    parts = re.split(r'(?m)^(?=#{2,3}\s+)', raw)
-    doc_title = path.stem
-    m = re.search(r'(?m)^#\s+(.+)$', raw)
+    meta, body_raw = _parse_rag_header(raw)
+    meta_hint = ' '.join(v for k in ('module', 'tags', 'summary') if (v := meta.get(k)))
+    parts = re.split(r'(?m)^(?=#{2,3}\s+)', body_raw)
+    doc_title = meta.get('module') or path.stem
+    m = re.search(r'(?m)^#\s+(.+)$', body_raw)
     if m:
         doc_title = m.group(1).strip()[:120]
     chunks = []
@@ -160,6 +210,7 @@ def _split_sections(path: Path, rel: str, weight: float, category: str):
                 'rel': rel,
                 'category': category,
                 'weight': weight,
+                'meta': meta_hint,
                 'text': body[offset:offset+1800],
                 'mtime': mtime,
             })
@@ -172,9 +223,15 @@ def status():
     for _, _, _, cat in docs:
         cats[cat] = cats.get(cat, 0) + 1
     cfg_dir = str(core.config().get('kb_dir') or '').strip()
+    auto_dir = resolve_auto_dir()
+    extra_list = [str(x) for x in extras]
+    if auto_dir is not None and str(auto_dir) not in extra_list and auto_dir != primary:
+        extra_list.append(str(auto_dir))
     return {
         'active_dir': str(primary),
-        'extra_dirs': [str(x) for x in extras],
+        'extra_dirs': extra_list,
+        'auto_dir': str(auto_dir) if auto_dir is not None else str((core.DATA / 'knowledge_auto').resolve()),
+        'auto_doc_count': cats.get('群聊自动沉淀知识', 0),
         'doc_count': len(docs),
         'categories': cats,
         'using_fallback': bool(cfg_dir) and primary != Path(cfg_dir).resolve(),
@@ -194,7 +251,7 @@ def search(query, group_id=None, limit=5, max_chars=6500):
     q_lower = q.lower()
     for p, rel, weight, category in docs:
         for ch in _split_sections(p, rel, weight, category):
-            hay_title = (ch['source'] + ' ' + ch['rel']).lower()
+            hay_title = (ch['source'] + ' ' + ch['rel'] + ' ' + ch.get('meta', '')).lower()
             hay_body = ch['text'].lower()
             score = 0.0
             matched_terms = 0

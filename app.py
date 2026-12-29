@@ -83,6 +83,8 @@ def state():
     import knowledge_base
     import send_guard
     import codex_watch
+    import knowledge_distill
+    import ai_radar
     import task_scheduler
     cfg=core.config()
     ready=False
@@ -103,6 +105,8 @@ def state():
         listener=dict(message_events.STATUS),outbox=outbox,events=events,transport=dict(ready=ready,detail=detail),
         send_guard=send_guard.summary(limit=20),
         codex_watch=dict(events=codex_watch.recent_events(limit=20),job=task_scheduler.SCHEDULER.status('codex_reset_watch')),
+        kb_auto=dict(**knowledge_distill.status(),job=task_scheduler.SCHEDULER.status('kb_auto_distill')),
+        ai_radar=dict(briefs=ai_radar.recent_briefs(limit=12),job=task_scheduler.SCHEDULER.status('ai_tool_radar')),
         scheduler_jobs=task_scheduler.SCHEDULER.status())
 
 @app.post('/api/config')
@@ -140,6 +144,11 @@ def save_config():
     if 'codex_watch_interval_sec' in d: _int_field('codex_watch_interval_sec',60,86400,'Codex 监测间隔应在 60–86400 秒之间')
     if 'codex_watch_jitter_sec' in d: _int_field('codex_watch_jitter_sec',0,120,'随机抖动应在 0–120 秒之间')
     if 'codex_watch_probe_jump_pct' in d: _int_field('codex_watch_probe_jump_pct',10,100,'额度突增阈值应在 10–100 之间')
+    if 'kb_auto_interval_sec' in d: _int_field('kb_auto_interval_sec',300,604800,'知识库沉淀周期应在 300–604800 秒之间')
+    if 'kb_auto_min_messages' in d: _int_field('kb_auto_min_messages',1,500,'知识库沉淀最少消息数应在 1–500 之间')
+    if 'ai_radar_interval_sec' in d: _int_field('ai_radar_interval_sec',3600,604800,'AI 新工具短报周期应在 3600–604800 秒之间')
+    if 'ai_radar_jitter_sec' in d: _int_field('ai_radar_jitter_sec',0,600,'AI 新工具短报抖动应在 0–600 秒之间')
+    if 'ai_radar_max_items' in d: _int_field('ai_radar_max_items',3,5,'AI 新工具短报条数应在 3–5 之间')
     if 'send_dedup_similarity' in d:
         val=d['send_dedup_similarity']
         if isinstance(val,bool): raise ValueError('去重相似度阈值应在 0.5–1.0 之间')
@@ -158,6 +167,27 @@ def save_config():
             if '..' in Path(kb_val).parts or not Path(kb_val).is_dir():
                 raise ValueError('知识库目录不存在或包含非法路径')
         d['kb_dir']=kb_val
+    if 'kb_auto_dir' in d:
+        if not isinstance(d['kb_auto_dir'],str): raise ValueError('本地自动沉淀知识库目录必须是字符串')
+        ka_val=d['kb_auto_dir'].strip()
+        if ka_val:
+            from pathlib import Path
+            if '..' in Path(ka_val).parts:
+                raise ValueError('本地自动沉淀知识库目录包含非法路径')
+        d['kb_auto_dir']=ka_val
+    if 'ai_radar_cron' in d:
+        if not isinstance(d['ai_radar_cron'],str): raise ValueError('AI 新工具短报 Cron 表达式必须是字符串')
+        rcron=d['ai_radar_cron'].strip()
+        if rcron:
+            import task_scheduler
+            task_scheduler.parse_cron(rcron)
+        d['ai_radar_cron']=rcron
+    if 'ai_radar_queries' in d:
+        import ai_radar
+        d['ai_radar_queries']=ai_radar.parse_list(d['ai_radar_queries'])[:4]
+    if 'ai_radar_group_ids' in d:
+        import ai_radar
+        d['ai_radar_group_ids']=ai_radar.parse_list(d['ai_radar_group_ids'])
     if 'codex_watch_cron' in d:
         if not isinstance(d['codex_watch_cron'],str): raise ValueError('Cron 表达式必须是字符串')
         cron_val=d['codex_watch_cron'].strip()
@@ -191,7 +221,7 @@ def save_config():
     if 'admin_sender_ids' in d:
         import send_guard
         d['admin_sender_ids']=send_guard.parse_sender_id_list(d['admin_sender_ids'])
-    for k in ('paused','sync_enabled','web_enabled','daily_enabled','daily_send','warmup_enabled','warmup_send','codex_watch_enabled','codex_watch_auto_send'):
+    for k in ('paused','sync_enabled','web_enabled','daily_enabled','daily_send','warmup_enabled','warmup_send','codex_watch_enabled','codex_watch_auto_send','kb_auto_enabled','ai_radar_enabled','ai_radar_auto_send'):
         if k in d and not isinstance(d[k],bool): raise ValueError('开关必须为布尔值')
     # Changing provider requires entering that provider's key, preventing accidental credential forwarding.
     if url.rstrip('/')!=cur_cfg['base_url'].rstrip('/') and not d.get('api_key'): raise ValueError('更换服务地址时请同时填写对应密钥')
@@ -330,6 +360,31 @@ def codex_watch_queue_api():
     d=request.get_json(silent=True)
     if not isinstance(d,dict) or not d.get('event_id'): raise ValueError('请指定要入队的监测事件 ID')
     queued=codex_watch.queue_event_manually(str(d['event_id']),d.get('group_ids'))
+    return jsonify(ok=True,queued=queued)
+
+@app.post('/api/kb-auto/run')
+def kb_auto_run_api():
+    import knowledge_distill
+    d=request.get_json(silent=True) or {}
+    gid=str(d.get('group_id') or '').strip() if isinstance(d,dict) else ''
+    force=bool(d.get('force',False)) if isinstance(d,dict) else False
+    if gid:
+        return task(knowledge_distill.distill_group,gid,force)
+    return task(knowledge_distill.distill_all,force)
+
+@app.post('/api/ai-radar/preview')
+def ai_radar_preview_api():
+    import ai_radar
+    d=request.get_json(silent=True) or {}
+    force=bool(d.get('force',True)) if isinstance(d,dict) else True
+    return task(ai_radar.generate_once,None,None,None,False,force)
+
+@app.post('/api/ai-radar/queue')
+def ai_radar_queue_api():
+    import ai_radar
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict) or not d.get('brief_id'): raise ValueError('请指定要入队的 AI 短报 ID')
+    queued=ai_radar.queue_brief_manually(str(d['brief_id']),d.get('group_ids'))
     return jsonify(ok=True,queued=queued)
 
 @app.post('/api/scheduler/reset')

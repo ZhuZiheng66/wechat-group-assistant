@@ -256,7 +256,7 @@ def _deliver_pending():
     today_prefix=core.now().strftime('%Y-%m-%d')
     with core.db() as c:
         c.execute("BEGIN IMMEDIATE")
-        rows=c.execute("SELECT o.* FROM outbox o JOIN groups g ON g.id=o.group_id WHERE o.status='draft' AND o.kind IN ('answer','daily','warmup_auto','warmup_manual','codex_watch') AND g.enabled=1 AND g.reply_enabled=1 ORDER BY o.id LIMIT 20").fetchall()
+        rows=c.execute("SELECT o.* FROM outbox o JOIN groups g ON g.id=o.group_id WHERE o.status='draft' AND o.kind IN ('answer','daily','warmup_auto','warmup_manual','codex_watch','ai_radar') AND g.enabled=1 AND g.reply_enabled=1 ORDER BY o.id LIMIT 20").fetchall()
         item=None
         group=None
         for cand in rows:
@@ -280,6 +280,11 @@ def _deliver_pending():
                 is_manual=str(d.get('ref') or '').startswith('codex_watch_manual:')
                 if not str(d['created']).startswith(today_prefix) or (not is_manual and not cfg.get('codex_watch_auto_send')):
                     c.execute("UPDATE outbox SET status='cancelled',error='Codex 自动发群已关闭或草稿已跨天过期' WHERE id=?",(d['id'],))
+                    continue
+            elif d['kind']=='ai_radar':
+                is_manual=str(d.get('ref') or '').startswith('ai_radar_manual:')
+                if not str(d['created']).startswith(today_prefix) or (not is_manual and not cfg.get('ai_radar_auto_send')):
+                    c.execute("UPDATE outbox SET status='cancelled',error='AI 新工具短报自动发群已关闭或草稿已跨天过期' WHERE id=?",(d['id'],))
                     continue
             allowed, guard_code, guard_reason = send_guard.check_send_allowed(
                 group_id=d['group_id'], content=d['content'], kind=d['kind'],
