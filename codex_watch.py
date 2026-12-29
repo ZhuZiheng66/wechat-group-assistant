@@ -286,45 +286,93 @@ def evaluate_probe_payload(payload: dict, now_ts: int, jump_pct: float = 35.0) -
     prev_pct = float(prev['remaining_pct'])
     prev_reset_at = str(prev.get('reset_at') or '').strip()
     prev_ts = int(prev.get('updated_ts') or 0)
-    delta = curr_pct - prev_pct
-    if delta < float(jump_pct):
-        return []
+    prev_raw = {}
+    try:
+        prev_raw = json.loads(prev.get('raw_json') or '{}')
+    except Exception:
+        prev_raw = {}
 
+    # Check if official reset credits increased (e.g. OpenAI granted bonus reset credits).
+    try:
+        curr_credits = max(0, int(payload.get('reset_credits_count') or 0))
+    except (TypeError, ValueError):
+        curr_credits = 0
+    try:
+        prev_credits = max(0, int(prev_raw.get('reset_credits_count') or 0))
+    except (TypeError, ValueError):
+        prev_credits = 0
+    if curr_credits > prev_credits:
+        day_bucket = datetime.fromtimestamp(now_ts, core.TZ).strftime('%Y-%m-%d')
+        ek = _event_key('local_probe_credits', f'{day_bucket}:{prev_credits}->{curr_credits}')
+        msg = f'本地探针检测到 Codex 新增额度重置券：可用数量从 {prev_credits} 增至 {curr_credits} 张'
+        if note:
+            msg += f'（{note}）'
+        events.append({
+            'event_key': ek,
+            'source': 'local_probe',
+            'event_type': 'unscheduled_quota_reset',
+            'title': f'Codex 发放了新的额度重置券（可用 {curr_credits} 张）',
+            'summary': msg,
+            'url': '',
+        })
+
+    delta = curr_pct - prev_pct
     is_unscheduled = False
     detail = ''
     if prev_reset_at:
         try:
             expected_reset_ts = core.timestamp(prev_reset_at)
-            # Trigger only if quota surged noticeably before the expected natural reset time.
-            if now_ts < expected_reset_ts - 300:
+            expected_disp = datetime.fromtimestamp(expected_reset_ts, core.TZ).strftime('%Y-%m-%d %H:%M')
+            # 1) Quota jumped >= jump_pct before natural reset
+            # 2) Partially-used window (<=92%) snapped back near full (>=95%) >=30m early
+            # 3) Window reset deadline itself moved forward >1h while >=30m before expected reset and quota didn't drop
+            if delta >= float(jump_pct) and now_ts < expected_reset_ts - 300:
                 is_unscheduled = True
-                detail = f'原预计重置时间 {prev_reset_at}，提前恢复了 {delta:.1f}% 额度'
+                detail = f'原预计重置时间 {expected_disp}，提前恢复了 {delta:.1f}% 额度'
+            elif (
+                delta >= 8.0
+                and prev_pct <= 92.0
+                and curr_pct >= 95.0
+                and now_ts < expected_reset_ts - 1800
+            ):
+                is_unscheduled = True
+                detail = f'原预计重置时间 {expected_disp}，提前清零回满（+{delta:.1f}%）'
+            elif curr_reset_at and now_ts < expected_reset_ts - 1800 and curr_pct >= prev_pct:
+                try:
+                    new_reset_ts = core.timestamp(curr_reset_at)
+                    if new_reset_ts > expected_reset_ts + 3600:
+                        new_disp = datetime.fromtimestamp(new_reset_ts, core.TZ).strftime('%Y-%m-%d %H:%M')
+                        is_unscheduled = True
+                        detail = f'原预计重置时间 {expected_disp}，周期已提前刷新至 {new_disp}'
+                except Exception:
+                    pass
         except Exception:
             pass
-    elif (now_ts - prev_ts) <= 3600 and prev_pct <= 65.0:
+    elif delta >= float(jump_pct) and (now_ts - prev_ts) <= 3600 and prev_pct <= 65.0:
         is_unscheduled = True
         detail = f'短时间内剩余配额从 {prev_pct:.1f}% 突增至 {curr_pct:.1f}%（+{delta:.1f}%）'
 
     if is_unscheduled:
         day_bucket = datetime.fromtimestamp(now_ts, core.TZ).strftime('%Y-%m-%d')
         ek = _event_key('local_probe_jump', f'{day_bucket}:{int(prev_pct // 10)}->{int(curr_pct // 10)}')
-        msg = f'本地探针检测到 Codex 非自然周期额度重置：剩余配额从 {prev_pct:.1f}% 升至 {curr_pct:.1f}%'
+        msg = f'检测到 Codex 非自然周期额度重置：剩余配额从 {prev_pct:.1f}% 升至 {curr_pct:.1f}%'
         if detail:
             msg += f'（{detail}）'
         if note:
-            msg += f'；备注：{note}'
+            msg += f'。当前状态：{note}'
+        msg += '。大家可以打开 Codex 看下自己的额度是否已刷新。'
         events.append({
             'event_key': ek,
             'source': 'local_probe',
             'event_type': 'unscheduled_quota_reset',
-            'title': f'Codex 额度疑已提前重置（{prev_pct:.0f}% → {curr_pct:.0f}%）',
+            'title': f'Codex 额度已提前重置（{prev_pct:.0f}% → {curr_pct:.0f}%）',
             'summary': msg,
             'url': '',
         })
     return events
 
 
-def run_local_probe(command: str, timeout_sec: int = 15) -> dict:
+def run_local_probe(command: str, timeout_sec: int = 20) -> dict:
     """Execute user-configured read-only probe command without shell=True and parse JSON stdout."""
     cmd_str = str(command or '').strip()
     if not cmd_str:
@@ -336,12 +384,14 @@ def run_local_probe(command: str, timeout_sec: int = 15) -> dict:
         raise ValueError('探针命令为空')
     proc = subprocess.run(
         args,
+        cwd=str(core.ROOT),
         capture_output=True,
         text=True,
         encoding='utf-8',
         errors='replace',
         timeout=timeout_sec,
         shell=False,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or '').strip()[:200]

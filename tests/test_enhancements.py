@@ -290,6 +290,97 @@ def test_codex_watch_local_probe_unscheduled_vs_natural_reset():
     assert e2 == []
 
 
+def test_codex_watch_early_full_reset_credits_and_silent_probe(monkeypatch, tmp_path):
+    from scripts import codex_quota_probe
+
+    # 1. Early full reset on partially used weekly quota (e.g. 84% -> 100%, delta=16 < jump_pct=35)
+    t0 = core.timestamp('2026-12-29T23:55:00+08:00')
+    weekly_reset = '2027-01-05T11:24:34+08:00'
+    assert codex_watch.evaluate_probe_payload(
+        {'remaining_pct': 84.0, 'reset_at': weekly_reset, 'reset_credits_count': 0},
+        now_ts=t0,
+        jump_pct=35,
+    ) == []
+
+    # Minor drift (84% -> 86%) must NOT trigger
+    assert codex_watch.evaluate_probe_payload(
+        {'remaining_pct': 86.0, 'reset_at': weekly_reset, 'reset_credits_count': 0},
+        now_ts=t0 + 300,
+        jump_pct=35,
+    ) == []
+
+    # Early snap back to 98% (e.g. reset to 100% then used 2% before poll) days before weekly_reset -> triggers
+    e_full = codex_watch.evaluate_probe_payload(
+        {'remaining_pct': 98.0, 'reset_at': '2027-01-06T12:00:00+08:00', 'reset_credits_count': 0},
+        now_ts=t0 + 600,
+        jump_pct=35,
+    )
+    assert len(e_full) == 1
+    assert e_full[0]['event_type'] == 'unscheduled_quota_reset'
+    assert '提前清零回满' in e_full[0]['summary']
+
+    # Early window deadline shift even when already near full (98% -> 100%, reset_at pushed +24h) -> triggers
+    e_shift = codex_watch.evaluate_probe_payload(
+        {'remaining_pct': 100.0, 'reset_at': '2027-01-07T15:00:00+08:00', 'reset_credits_count': 0},
+        now_ts=t0 + 800,
+        jump_pct=35,
+    )
+    assert len(e_shift) == 1
+    assert '周期已提前刷新' in e_shift[0]['summary']
+
+    # 2. Reset credits granted (0 -> 1) triggers unscheduled reset alert
+    e_cred = codex_watch.evaluate_probe_payload(
+        {'remaining_pct': 100.0, 'reset_at': '2027-01-07T15:00:00+08:00', 'reset_credits_count': 1, 'note': '官方发放重置券'},
+        now_ts=t0 + 900,
+        jump_pct=35,
+    )
+    assert len(e_cred) == 1
+    assert '重置券' in e_cred[0]['title']
+
+    # 3. Probe script payload extraction never leaks sensitive IDs
+    extracted = codex_quota_probe.extract_quota_payload(
+        {
+            'limitId': 'codex',
+            'planType': 'plus',
+            'primary': {'usedPercent': 14, 'windowDurationMins': 300, 'resetsAt': 1798572879},
+            'secondary': {'usedPercent': 16, 'windowDurationMins': 10080, 'resetsAt': 1799119474},
+        },
+        {'availableCount': 0, 'credits': []},
+        probe_source='app_server',
+    )
+    assert extracted['remaining_pct'] == 84.0
+    assert extracted['window_label'] == 'weekly'
+    assert extracted['reset_credits_count'] == 0
+    assert '7天周额度余 84%' in extracted['note']
+    assert '5h窗口余 86%' in extracted['note']
+
+    # Fallback session JSONL parsing works offline for fresh files and rejects stale files
+    sess = tmp_path / 'rollout-test.jsonl'
+    sess.write_text(
+        '{"timestamp":"2026-12-29T00:00:00Z","payload":{"rate_limits":{"plan_type":"plus","secondary":{"used_percent":22,"resets_at":1799119474}}}}\n',
+        encoding='utf-8',
+    )
+    fb = codex_quota_probe.probe_via_sessions(tmp_path)
+    assert fb['remaining_pct'] == 78.0 and fb['probe_source'] == 'session_fallback'
+    import os
+    old_t = os.path.getmtime(sess) - 7200
+    os.utime(sess, (old_t, old_t))
+    with pytest.raises(RuntimeError):
+        codex_quota_probe.probe_via_sessions(tmp_path, max_age_sec=1800)
+
+    # 4. run_local_probe passes CREATE_NO_WINDOW on Windows and sets cwd=core.ROOT
+    captured_kwargs = {}
+    def fake_run(args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout='{"remaining_pct": 84.0}', stderr='')
+    monkeypatch.setattr(codex_watch.subprocess, 'run', fake_run)
+    out = codex_watch.run_local_probe('python scripts/codex_quota_probe.py')
+    assert out['remaining_pct'] == 84.0
+    assert captured_kwargs['shell'] is False
+    assert captured_kwargs['cwd'] == str(core.ROOT)
+    assert captured_kwargs['creationflags'] == getattr(codex_watch.subprocess, 'CREATE_NO_WINDOW', 0)
+
+
 def test_codex_watch_auto_send_and_manual_queue_safety(monkeypatch):
     t0 = int(core.now().timestamp())
     core.save_config({
