@@ -34,6 +34,7 @@ $('ai-radar-preview-button').onclick=()=>guard(async()=>{
   panel.replaceChildren();
   const r=await job('ai-radar/preview',{});
   panel.append(el('div',r.content,'prose'));
+  if(r.skipped){toast('合格内容不足，本轮未出报');return;}
   for(const [i,item] of r.items.entries()) panel.append(el('p',(i+1)+'. '+item.url,'muted'));
   panel.append(button('复制预览',()=>navigator.clipboard.writeText(r.content)));
   toast('本次预览未保存、未入队');

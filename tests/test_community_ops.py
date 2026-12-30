@@ -146,7 +146,7 @@ def test_ai_radar_defaults_preview_only_150_char_limit_and_48h_dedup():
     assert cfg['ai_radar_interval_sec'] == 172800
 
     fake_sources = [
-        {'title': 'GitHub - demo/fast-mcp: Lightweight MCP gateway', 'snippet': 'One-command local MCP router.', 'url': 'https://github.com/demo/fast-mcp', 'date': '2026-12-28', 'source': 'web_search'},
+        {'title': 'GitHub - demo/study-cards: AI study cards', 'snippet': 'Turn lecture notes into flashcards.', 'url': 'https://github.com/demo/study-cards', 'date': '2026-12-28', 'source': 'web_search'},
         {'title': 'Cursor 1.2 ships background subagents', 'snippet': 'Parallel tasks with diff preview.', 'url': 'https://example.com/cursor-1-2', 'date': '2026-12-29', 'source': 'web_news'},
         {'title': 'Claude Code adds local hook guardrails', 'snippet': 'Pre-tool hooks for safer runs.', 'url': 'https://example.com/claude-hooks', 'date': '2026-12-29', 'source': 'web_news'},
     ]
@@ -157,7 +157,7 @@ def test_ai_radar_defaults_preview_only_150_char_limit_and_48h_dedup():
     def fake_llm(sys_prompt, user_prompt, max_tokens=1100):
         return json.dumps({
             'items': [
-                {'name': 'fast-mcp', 'line': long_desc, 'url': 'https://github.com/demo/fast-mcp'},
+                {'name': 'study-cards', 'line': long_desc, 'url': 'https://github.com/demo/study-cards'},
                 {'name': 'Cursor 后台子代理', 'line': 'Cursor 更新支持并行后台子代理跑任务，改完直接给 diff 预览，适合同时修多个独立小需求。', 'url': 'https://example.com/cursor-1-2'},
                 {'name': 'Claude Code Hooks', 'line': 'Claude Code 新增本地工具调用前钩子，可自动拦危险命令或自动跑测试，工程安全感提升明显。', 'url': 'https://example.com/claude-hooks'},
             ]
@@ -185,12 +185,13 @@ def test_ai_radar_defaults_preview_only_150_char_limit_and_48h_dedup():
 
 def test_ai_radar_send_guard_rate_limit_and_auto_send_revocation(monkeypatch):
     t0 = int(core.now().timestamp())
-    fake_sources = [{'title': 'Tool A', 'snippet': 'Desc A', 'url': 'https://example.com/a', 'date': '2026-12-29', 'source': 'web'}]
+    fake_sources = [dict(title=title, url='https://example.com/' + key) for key, title in
+                    [('a', 'AI code search'), ('b', 'PDF exporter'), ('c', 'Lecture notes')]]
     fake_llm = lambda *a, **k: json.dumps({
         'items': [
             {'name': 'ToolA', 'url': 'https://example.com/a', 'line': 'ToolA：轻量本地命令行代码检索工具，免配置直接索引仓库。'},
-            {'name': 'ToolB', 'line': 'ToolB：开源 PDF 转 Markdown 插件，对公式和表格保留更稳。'},
-            {'name': 'ToolC', 'line': 'ToolC：本地模型路由网关，可按任务自动切免费与主力模型。'},
+            {'name': 'ToolB', 'url': 'https://example.com/b', 'line': 'ToolB：开源 PDF 转 Markdown 插件，对公式和表格保留更稳。'},
+            {'name': 'ToolC', 'url': 'https://example.com/c', 'line': 'ToolC：课堂录音可以转成带时间戳的笔记，方便复习。'},
         ]
     }, ensure_ascii=False)
 

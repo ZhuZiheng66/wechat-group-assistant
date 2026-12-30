@@ -159,15 +159,18 @@ def test_source_outage(monkeypatch):
 def test_read_only_preview_never_opens_db(monkeypatch):
     core.save_config({'ai_radar_auto_send': True})
     url = 'https://github.com/demo/agent'
-    monkeypatch.setattr(ai_radar, 'search_public_trends', lambda: [dict(title='AI agent', url=url)])
+    extras = [dict(line='复习时把笔记变成练习题', url=url+'-notes'),
+              dict(line='写报告时检索参考文献', url=url+'-papers')]
+    monkeypatch.setattr(ai_radar, 'search_public_trends', lambda: [dict(title='AI agent', url=url), *extras])
     monkeypatch.setattr(core, 'db', lambda: pytest.fail('no db allowed'))
     def llm(system, prompt, **kwargs):
         assert 'local_frontier' not in prompt
         return json.dumps({'items': [dict(line='编造链接不能进入预览', url='https://example.org/fake'),
-                                    dict(line='真实工具说明' * 50, url=url), dict(line='同源重复不得入选', url=url)]})
+                                    dict(line='真实工具说明' * 50, url=url), dict(line='同源重复不得入选', url=url), *extras]})
     monkeypatch.setattr(core, 'llm', llm)
     result = ai_radar.preview()
-    assert len(result['items']) == 1 and result['queued_groups'] == 0
+    assert [x['url'] for x in result['items']] == [url, url+'-notes', url+'-papers']
+    assert result['queued_groups'] == 0
     assert max(map(len, result['content'].splitlines())) <= 150
     assert result['items'][0]['url'] == url
 
@@ -191,12 +194,13 @@ def test_nested_auto_dir_not_shared(isolated):
 def test_parallel_brief_dedup():
     import threading
     gate = threading.Barrier(2)
-    url = 'https://example.org/ai'
+    urls = [f'https://example.org/ai/{i}' for i in range(3)]
     def generate(index):
         def model(*a, **kw):
             gate.wait(timeout=4)
-            return json.dumps({'items': [dict(line=('AI 功能说明' if index else '工具上手指南') * 6, url=url)]})
-        return ai_radar.generate_once(now_ts=1800000000+index, search_fn=lambda: [dict(url=url)], llm_fn=model)
+            return json.dumps({'items': [dict(line=('AI 功能说明' if index else '工具上手指南') * 6 + suffix, url=url)
+                                         for url, suffix in zip(urls, ('学习', '办公', '创作'))]})
+        return ai_radar.generate_once(now_ts=1800000000+index, search_fn=lambda: [dict(url=u) for u in urls], llm_fn=model)
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(generate, range(2)))
     assert sum(r['skipped'] for r in results) == 1
