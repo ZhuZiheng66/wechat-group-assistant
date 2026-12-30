@@ -181,6 +181,8 @@ def process_incoming(mid, now_ts=None):
             try:
                 picture=quoted_images.load(r['group_id'],quote['quote_id'])
                 result=core.answer(r['group_id'],combined_text,image=picture,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])['answer']
+            except core.UpstreamError:
+                raise
             except ValueError as exc:
                 result='暂时没能读取这张引用图片：'+str(exc)
         else:
@@ -192,6 +194,8 @@ def process_incoming(mid, now_ts=None):
             if recent_pic:
                 try:
                     response=core.answer(r['group_id'],combined_text,image=recent_pic,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])
+                except core.UpstreamError:
+                    raise
                 except ValueError:
                     response=core.answer(r['group_id'],combined_text,sender=r['sender'],sender_id=r['sender_id'],before_ts=r['ts'],exclude_id=r['id'])
             else:
@@ -207,8 +211,22 @@ def process_incoming(mid, now_ts=None):
         core.event('已生成 @答疑并进入发送队列'+(f'（已聚合 {len(merged_rows)} 条连发消息）' if len(merged_rows)>1 else ''))
         return 'draft'
     except Exception as e:
-        with core.db() as c: c.execute("UPDATE inbox SET state='failed',error=? WHERE message_id=?",(str(e),mid))
-        core.event('答疑生成失败：'+str(e),'error')
+        reason = str(e) if isinstance(e, core.UpstreamError) else type(e).__name__
+        with core.db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            job = c.execute("SELECT retries FROM incoming_jobs WHERE message_id=? AND state='processing'", (mid,)).fetchone()
+            if isinstance(e, core.UpstreamError) and e.transient and job and job[0] < 2:
+                import random
+                delay = max(e.retry_after, 10 * 3 ** job[0] + random.randint(0, 4))
+                due = max(cur_ts, int(core.now().timestamp())) + delay
+                if due <= r['ts'] + 600:
+                    c.execute("UPDATE incoming_jobs SET state='queued', ready_at=?, retries=retries+1 WHERE message_id=?", (due, mid))
+                    c.execute("DELETE FROM inbox WHERE message_id=? AND state='processing'", (mid,))
+                    c.execute("INSERT INTO events(created,level,text) VALUES (?,?,?)",
+                              (core.now().isoformat(), 'warning', f'{reason}，{delay} 秒后重试答疑'))
+                    return 'retry'
+            c.execute("UPDATE inbox SET state='failed',error=? WHERE message_id=? AND state='processing'", (reason, mid))
+        core.event('答疑生成失败：'+reason,'error')
         return 'failed'
 
 def scheduler_tick(reference=None):

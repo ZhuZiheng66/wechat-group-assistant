@@ -29,7 +29,15 @@ $('ask-button').onclick=()=>guard(async()=>{const r=await job('ask',{group_id:$(
 document.querySelectorAll('.suggestion').forEach(b=>b.onclick=()=>{$('question').value=b.textContent;});
 $('codex-check-button').onclick=()=>guard(async()=>{const r=await job('codex-watch/check',{});await refresh();toast(`检测完成：命中 ${r.detected} 条，新增 ${r.created} 条`+(r.errors?.length?`（部分源告警：${r.errors[0]}）`:''));});
 $('codex-reset-circuit').onclick=()=>guard(async()=>{await api('scheduler/reset',{name:'codex_reset_watch'});await refresh();toast('已解除熔断并恢复调度');});
-$('ai-radar-preview-button').onclick=()=>guard(async()=>{const r=await job('ai-radar/preview',{force:true});await refresh();toast(r.skipped?'48小时内已有相似短报':'AI 新工具短报只读预览已生成（未发群）');});
+$('ai-radar-preview-button').onclick=()=>guard(async()=>{
+  const panel=$('radar-readonly');
+  panel.replaceChildren();
+  const r=await job('ai-radar/preview',{});
+  panel.append(el('div',r.content,'prose'));
+  for(const [i,item] of r.items.entries()) panel.append(el('p',(i+1)+'. '+item.url,'muted'));
+  panel.append(button('复制预览',()=>navigator.clipboard.writeText(r.content)));
+  toast('本次预览未保存、未入队');
+});
 $('ai-radar-reset-circuit').onclick=()=>guard(async()=>{await api('scheduler/reset',{name:'ai_tool_radar'});await refresh();toast('已解除 AI 新工具短报熔断');});
 $('kb-auto-run-button').onclick=()=>guard(async()=>{const r=await job('kb-auto/run',{force:false});await refresh();toast(`知识库沉淀完成：新增 ${r.added??0} / 合并 ${r.merged??0} / 去重 ${r.deduped??0}`);});
 $('kb-auto-reset-circuit').onclick=()=>guard(async()=>{await api('scheduler/reset',{name:'kb_auto_distill'});await refresh();toast('已解除知识库沉淀熔断');});

@@ -164,6 +164,8 @@ def init_db():
         if 'aggregate_window_sec' not in group_cols:
             c.execute('ALTER TABLE groups ADD COLUMN aggregate_window_sec INTEGER DEFAULT 0')
         job_cols = {r[1] for r in c.execute('PRAGMA table_info(incoming_jobs)').fetchall()}
+        if 'retries' not in job_cols:
+            c.execute('ALTER TABLE incoming_jobs ADD COLUMN retries INTEGER NOT NULL DEFAULT 0')
         if 'ready_at' not in job_cols:
             c.execute('ALTER TABLE incoming_jobs ADD COLUMN ready_at INTEGER DEFAULT 0')
         c.execute("CREATE INDEX IF NOT EXISTS jobs_ready ON incoming_jobs(state,ready_at,created)")
@@ -254,6 +256,32 @@ def ingest(group_id, rows, enqueue=False, *, trusted_source=False):
                     c.execute('INSERT INTO search VALUES (?,?,?)',(row[0],group_id,tokens(row[5])))
     return added
 
+class UpstreamError(ValueError):
+    """Only safe diagnostics cross the service boundary. Never retry delivery."""
+    def __init__(self, reason, transient=False, retry_after=0):
+        super().__init__(reason)
+        self.transient = transient
+        self.retry_after = retry_after
+
+
+def check_response(response):
+    if response.ok:
+        return
+    code = response.status_code
+    reason = {401: '鉴权失败', 403: '无访问权限', 429: '请求限流', 408: '请求超时'}.get(
+        code, '上游暂不可用' if code >= 500 else '请求被拒绝')
+    wait = getattr(response, 'headers', {}).get('Retry-After', '')
+    try:
+        delay = max(0, int(wait))
+    except (ValueError, TypeError):
+        from email.utils import parsedate_to_datetime
+        try:
+            delay = max(0, int(parsedate_to_datetime(wait).timestamp() - now().timestamp()) + 1)
+        except (ValueError, TypeError, OverflowError):
+            delay = 0
+    raise UpstreamError(f'模型服务 HTTP {code}：{reason}', code in (408, 429) or 500 <= code < 600, delay)
+
+
 def llm(system, prompt, max_tokens=1800):
     from supervisor import SUPERVISOR
     SUPERVISOR.progress()
@@ -264,25 +292,25 @@ def llm(system, prompt, max_tokens=1800):
         response = requests.post(base_url.rstrip('/') + '/chat/completions',
             headers={'Authorization': 'Bearer ' + key}, json={
                 'model': model, 'messages': [{'role':'system','content':system},
-                {'role':'user','content':prompt}], 'max_tokens':max_tokens, 'temperature':0.2}, timeout=(15, 150))
-        if not response.ok:
-            raise ValueError(f'模型服务返回 HTTP {response.status_code}，请检查模型权限/余额')
+                {'role':'user','content':prompt}], 'max_tokens':max_tokens, 'temperature':0.2}, timeout=(8, 30 if max_tokens <= 300 else 100))
+        check_response(response)
         result = response.json()['choices'][0]['message']['content']
         if not isinstance(result, str) or not result.strip():
             raise ValueError('模型未返回有效正文')
         return result
-    except (KeyError, IndexError, TypeError):
-        raise ValueError('模型服务返回格式异常') from None
+    except (KeyError, IndexError, TypeError, requests.exceptions.JSONDecodeError):
+        raise UpstreamError('模型服务返回格式异常') from None
+    except requests.Timeout:
+        raise UpstreamError('模型服务超时', True) from None
     except requests.RequestException:
-        raise ValueError('模型服务连接失败或超时；请求未自动重试') from None
+        raise UpstreamError('模型服务连接失败', True) from None
 
 def models():
     base_url, _, key = llm_credentials()
     try:
         r = requests.get(base_url.rstrip('/') + '/models',
                          headers={'Authorization':'Bearer ' + key}, timeout=30)
-        if not r.ok:
-            raise ValueError(f'模型列表 HTTP {r.status_code}')
+        check_response(r)
         return sorted({x['id'] for x in r.json().get('data', [])})
     except (requests.RequestException, KeyError, AttributeError, TypeError):
         raise ValueError('无法连接模型列表接口') from None
@@ -375,6 +403,7 @@ def retrieve(group_id, question, start=None, end=None, limit=28, keywords=None, 
     if before_ts is not None:
         end = min(end, int(before_ts) + 1)
     stop = {'的','了','吗','呢','是','在','我','你','我们','大家','什么','怎么','一下','上周','最近','请','帮','总结','消息','新消息','条'}
+    stop.update({'群里','之前','以前','谁','发过','说过','提过','链接','本群','哪个','帮忙','分享','过','发','说','提'})
     if keywords:
         raw_terms = []
         for kw in keywords:
@@ -383,24 +412,35 @@ def retrieve(group_id, question, start=None, end=None, limit=28, keywords=None, 
     else:
         terms = list(dict.fromkeys(t for t in tokens(question).split() if t not in stop))[:40]
     with db() as c:
+        # An imported batch may contain later messages with the same Unix second.
+        anchor = c.execute('SELECT ts,rowid FROM messages WHERE group_id=? AND id=?',
+                           (group_id, exclude_id)).fetchone() if exclude_id else None
+        cutoff = tuple(anchor) if anchor else (end, 0)
         if terms:
             query = ' OR '.join('"'+t.replace('"','')+'"' for t in terms)
             hits = c.execute('''SELECT m.*,bm25(search) AS score FROM search JOIN messages m ON m.id=search.message_id
               WHERE search MATCH ? AND m.group_id=? AND m.ts>=? AND m.ts<?
-              AND m.text NOT LIKE '【群知%' AND m.text NOT LIKE '【AI试运行摘要】%' ORDER BY score LIMIT ?''',
-              (query,group_id,start,end,limit)).fetchall()
+              AND (m.ts,m.rowid)<(?,?) AND m.is_self=0 AND m.text NOT LIKE '【群知%' AND m.text NOT LIKE '【AI试运行摘要】%' ORDER BY score LIMIT ?''',
+              (query,group_id,start,end,*cutoff,limit*3)).fetchall()
+            # Prefer full entity matches over a single common word. Preserve BM25 as tie-break.
+            def rank(row):
+                body = row['text'].casefold()
+                coverage = sum(len(term) for term in terms if term in body)
+                phrase = any(len(k) >= 3 and k.casefold() in body for k in keywords or [])
+                return (-int(phrase), -coverage, row['score'], -row['ts'])
+            hits = sorted(hits, key=rank)[:limit]
         else:
             hits = []
         # Include neighboring messages to preserve replies, corrections and decisions.
         found = {r['id']:dict(r) for r in hits if not exclude_id or r['id'] != exclude_id}
         for r in list(found.values())[:12]:
             neighbors = c.execute('''SELECT * FROM messages WHERE group_id=? AND ts BETWEEN ? AND ?
-              AND ts>=? AND ts<? AND text NOT LIKE '【群知%' AND text NOT LIKE '【AI试运行摘要】%' ORDER BY abs(ts-?) LIMIT 4''',
-              (group_id,r['ts']-180,r['ts']+180,start,end,r['ts'])).fetchall()
+              AND ts>=? AND ts<? AND (ts,rowid)<(?,?) AND is_self=0 AND text NOT LIKE '【群知%' AND text NOT LIKE '【AI试运行摘要】%' ORDER BY abs(ts-?) LIMIT 4''',
+              (group_id,r['ts']-180,r['ts']+180,start,end,*cutoff,r['ts'])).fetchall()
             for x in neighbors:
                 if not exclude_id or x['id'] != exclude_id:
                     found[x['id']] = dict(x)
-    return sorted(found.values(), key=lambda x:x['ts'])[:64]
+    return sorted(list(found.values())[:64], key=lambda x:x['ts'])
 
 
 def _extract_json_obj(raw):
@@ -418,9 +458,27 @@ def _extract_json_obj(raw):
         return None
 
 
+def local_intent(question):
+    """Only shortcut high-confidence cases. Never send chat history to a search engine."""
+    q = question.strip().strip('？?。！!～~ ')
+    if re.fullmatch(r'你好呀?|哈[哈喽]+|谢谢你?|多谢|收到|好的?|在吗|早安|晚安|hi|hello|ok', q, re.I):
+        return 'smalltalk'
+    if re.fullmatch(r'然后呢|为什么呢?|怎么弄|具体点|展开讲讲|继续|再说详细点|那怎么办|举个例子|还有呢', q):
+        return 'followup'
+    if re.search(r'谁(?:发|说|提|分享)过?|群里(?:之前|以前|提过|说过|发过)|本群.{0,8}(?:决定|约定|提过)', q):
+        return 'history'
+    if re.search(r'最新|今天发布|现在多少钱|实时|联网查|刚发布|今日新闻', q) and not re.search(r'群里|本群|群聊|消息|不要联网|不用联网|禁止联网', q):
+        return 'live'
+    return ''
+
+
 def plan_context(question, recent_preview, reference=None, sender=None, has_image=False):
     """Let the AI understand the member's real intent and decide what group context to read."""
     n = reference or now()
+    intent = '' if has_image else local_intent(question)
+    if intent in ('smalltalk', 'followup'):
+        return dict(mode='chat', count=12, start='', end='', keywords=[], use_kb=False,
+                    use_web=False, fallback=False, intent=intent)
     preview_lines = '\n'.join(
         f"{datetime.fromtimestamp(r['ts'],TZ):%m-%d %H:%M} {r['sender']}: {r['text'][:140]}"
         for r in recent_preview[-12:]
@@ -460,11 +518,18 @@ def plan_context(question, recent_preview, reference=None, sender=None, has_imag
     try:
         raw = llm(planner_sys, user_payload, max_tokens=260)
         plan = _extract_json_obj(raw)
+    except UpstreamError:
+        raise
     except Exception:
         plan = None
     if not plan or plan.get('mode') not in ('recent', 'time_range', 'search', 'chat'):
-        return dict(mode='chat', count=30, start='', end='', keywords=[], use_kb=True, use_web=False, fallback=True)
-    mode = plan['mode']
+        plan = dict(mode='chat', use_kb=not intent, fallback=True)
+        if re.search(r'总结|回顾|爬楼|梳理|压缩', question) and not intent:
+            count_match = re.search(r'(\d+)\s*条', question)
+            start, end = time_range(question, n)
+            plan.update(mode='time_range' if start else 'recent', count=count_match[1] if count_match else 120,
+                        start=datetime.fromtimestamp(start, TZ).isoformat(), end=datetime.fromtimestamp(end, TZ).isoformat())
+    mode = 'search' if intent == 'history' else plan['mode']
     count = plan.get('count', 30)
     try:
         count = max(1, min(int(count), 300))
@@ -478,7 +543,11 @@ def plan_context(question, recent_preview, reference=None, sender=None, has_imag
         use_web = False
     else:
         use_kb = _parse_bool(plan.get('use_kb'), default=True)
-        use_web = _parse_bool(plan.get('use_web'), default=(mode == 'chat'))
+        use_web = mode == 'chat' and (intent == 'live' or _parse_bool(plan.get('use_web')))
+        if re.search(r'群里|本群|群聊|不要联网|不用联网|禁止联网', question):
+            use_web = False
+        if mode == 'search':
+            use_kb = False
     return dict(
         mode=mode,
         count=count,
@@ -487,7 +556,8 @@ def plan_context(question, recent_preview, reference=None, sender=None, has_imag
         keywords=kws,
         use_kb=use_kb,
         use_web=use_web,
-        fallback=False,
+        fallback=bool(plan.get('fallback')),
+        intent=intent or ('history' if mode == 'search' else 'live' if use_web else 'knowledge' if use_kb else mode),
     )
 
 SYSTEM = '''你是微信群历史资料助手。只根据提供的本群记录回答，禁止凭常识编造群内事实。
@@ -596,15 +666,21 @@ def answer(group_id, question, image=None, sender=None, before_ts=None, exclude_
             else:
                 coverage_note = '当前群内暂无可读取的消息'
     elif mode == 'search':
-        hist = retrieve(group_id, question, limit=24, keywords=plan['keywords'], before_ts=before_ts, exclude_id=exclude_id)[:48]
+        hist = retrieve(group_id, question, limit=24, keywords=plan['keywords'], before_ts=before_ts, exclude_id=exclude_id)
+        if not hist and not image:
+            return dict(answer='我没在已收录的本群记录里查到。还记得大概日期或原话里的关键词吗？',
+                        sources=[], retrieved=0, web={'status': 'skipped', 'results': []},
+                        kb_hits=[], plan=plan, coverage='本群历史检索未命中')
         merged = {r['id']: r for r in hist}
         for r in recent_preview[-12:]:
+            if r.get('is_self') or not hist:
+                continue
             merged.setdefault(r['id'], r)
         rows = sorted(merged.values(), key=lambda x: x['ts'])
         coverage_note = f'已按关键词 {plan["keywords"] or ["默认"]} 检索历史（命中 {len(hist)} 条）并附带最近上下文，共 {len(rows)} 条'
     else:
-        recent_chat = recent_messages(group_id, limit=25, before_ts=before_ts, exclude_id=exclude_id, include_bot=True)
-        hist = retrieve(group_id, question, limit=10, before_ts=before_ts, exclude_id=exclude_id) if plan.get('fallback') else []
+        recent_chat = recent_preview if plan.get('intent') in ('smalltalk', 'followup') else recent_messages(group_id, limit=25, before_ts=before_ts, exclude_id=exclude_id, include_bot=True)
+        hist = retrieve(group_id, question, limit=10, before_ts=before_ts, exclude_id=exclude_id) if plan['use_kb'] and not plan['use_web'] else []
         merged = {r['id']: r for r in recent_chat}
         for r in hist[:15]:
             merged.setdefault(r['id'], r)
@@ -629,7 +705,7 @@ def answer(group_id, question, image=None, sender=None, before_ts=None, exclude_
                 memory = group_memory.context(c, DATA, group_id, sender_id)
         except (sqlite3.Error, ValueError, OSError):
             pass
-        if plan['use_kb'] or re.search(r'(?i)(?<![a-z])ai(?![a-z])|chatgpt|codex|claude|gemini|deepseek|提示词|知识库|大模型|接口|api|人工智能|rag', question):
+        if mode == 'chat' and (plan['use_kb'] or re.search(r'(?i)(?<![a-z])ai(?![a-z])|chatgpt|codex|claude|gemini|deepseek|提示词|知识库|大模型|接口|api|人工智能|rag', question)):
             import knowledge_base
             try:
                 kb_hits, kb_text = knowledge_base.search(question, group_id=group_id)
@@ -643,6 +719,8 @@ def answer(group_id, question, image=None, sender=None, before_ts=None, exclude_
 
     system='''你是本微信群的 AI 群助手，像一个真正看懂群聊上下文、靠谱实在的群友/技术助教，直接务实地帮大家解决问题。
 说话风格：
+- 先直接回应问题。打招呼一句话就好，追问优先接着上一轮，指代不明就问一句。排错先给最可能原因和一个能验证的操作。
+- 群内查证只认原始群友记录；助手旧答不能作证。没有命中就说没查到，必要时问关键词或日期。时效问题没有联网证据就明确说尚未核实。
 - 朴实、清晰、正常说话，能自然接住群里刚刚的上下文；不模仿任何人、不自称替身、不刻意玩梗搞笑、不油腻，也不写冗长免责八股文；
 - 禁止使用 [旺柴]（狗头）、[捂脸] 等微信表情码或成堆 emoji，默认纯文字自然表达即可；
 - 全程用“你”不用“您”，短段换行方便手机阅读；
@@ -664,6 +742,7 @@ def answer(group_id, question, image=None, sender=None, before_ts=None, exclude_
         'sender': sender or '群友',
         'question': question,
         'mode': mode,
+        'intent': plan.get('intent', mode),
         'coverage': coverage_note,
         'knowledge': kb_text,
         'memory': memory,

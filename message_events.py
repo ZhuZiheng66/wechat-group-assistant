@@ -76,9 +76,9 @@ def worker():
             return
     try:
         outcome = connectors.process_incoming(row[0], now_ts=now_ts)
-        if outcome != 'aggregating':
+        if outcome not in ('aggregating', 'retry'):
             with core.db() as c:
-                c.execute("UPDATE incoming_jobs SET state='done' WHERE message_id=?", (row[0],))
+                c.execute("UPDATE incoming_jobs SET state='done' WHERE message_id=? AND state='processing'", (row[0],))
         return False if outcome == 'failed' else 'more'
     except BaseException:
         with core.db() as c:

@@ -43,7 +43,11 @@ def unexpected(e):
 @app.get('/api/health')
 def health():
     from supervisor import SUPERVISOR, wechat_running
-    return jsonify(**SUPERVISOR.snapshot(), wechat_running=wechat_running())
+    snapshot = SUPERVISOR.snapshot()
+    expected = {'answer-0', 'answer-1', 'message-events', 'delivery', 'group-memory', 'reports', 'standalone-scheduler'}
+    if not expected.issubset(snapshot['threads']):
+        snapshot.update(healthy=False, degraded=True)
+    return jsonify(**snapshot, wechat_running=wechat_running())
 
 @app.get('/')
 def index(): return render_template('index.html',token=TOKEN)
@@ -375,9 +379,7 @@ def kb_auto_run_api():
 @app.post('/api/ai-radar/preview')
 def ai_radar_preview_api():
     import ai_radar
-    d=request.get_json(silent=True) or {}
-    force=bool(d.get('force',True)) if isinstance(d,dict) else True
-    return task(ai_radar.generate_once,None,None,None,False,force)
+    return task(ai_radar.preview)
 
 @app.post('/api/ai-radar/queue')
 def ai_radar_queue_api():
@@ -395,9 +397,19 @@ def scheduler_reset_api():
     job=task_scheduler.SCHEDULER.reset_circuit(str(d['name']).strip())
     return jsonify(ok=True,job=job)
 
+def server_log(path, max_bytes=5 * 1024 * 1024):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    handler = RotatingFileHandler(path, maxBytes=max_bytes, backupCount=3, encoding='utf-8', delay=True)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
+    return handler
+
+
 if __name__=='__main__':
     # Claim the loopback port before recovering any queues or starting senders.
     from werkzeug.serving import make_server
     with make_server('127.0.0.1', 8765, app, threaded=True) as server:
+        import logging
+        logging.basicConfig(level=logging.WARNING, handlers=[server_log(core.DATA / 'server.log')], force=True)
         connectors.start_scheduler()
         server.serve_forever()

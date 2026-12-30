@@ -35,7 +35,7 @@ class Supervisor:
             if name in self.jobs:
                 return
             self.jobs[name] = Job(tick, interval, timeout, self.clock())
-            if self.monitor is None:
+            if self.monitor is None or not self.monitor.is_alive():
                 self.monitor = threading.Thread(target=self._watch, daemon=True, name='watchdog')
                 self.monitor.start()
             self.check()
@@ -73,7 +73,10 @@ class Supervisor:
                     job.beat = self.clock()
                     job.errors = job.errors + 1 if result is False else 0
                     job.last_error = 'degraded' if result is False else ''
-                if self.stop.wait(0 if result == 'more' else job.interval):
+                delay = 0 if result == 'more' else job.interval
+                if result is False:
+                    delay = max(delay, min(60, 2 ** min(job.errors, 6)))
+                if self.stop.wait(delay):
                     break
         except BaseException as exc:
             # Reporting must work even when the SQLite event log is unavailable.
@@ -103,7 +106,7 @@ class Supervisor:
             monitor_ok = bool(self.monitor and self.monitor.is_alive() and now-self.last_check < 10)
             return dict(pid=os.getpid(), process_alive=True, watchdog_alive=monitor_ok,
                         healthy=monitor_ok and all(j['healthy'] or j['recovering'] for j in jobs.values()),
-                        degraded=any(j['consecutive_errors'] for j in jobs.values()), threads=jobs)
+                        degraded=not monitor_ok or any(not j['healthy'] or j['consecutive_errors'] for j in jobs.values()), threads=jobs)
 
 
 def wechat_running():

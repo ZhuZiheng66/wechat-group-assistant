@@ -1,5 +1,8 @@
 .venv/
 private/
+knowledge/09-每日精华总结/*/
+knowledge/11-群聊做梦记忆/
+*.log.*
 vendor/
 output/
 __pycache__/

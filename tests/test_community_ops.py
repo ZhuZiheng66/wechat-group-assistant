@@ -188,7 +188,7 @@ def test_ai_radar_send_guard_rate_limit_and_auto_send_revocation(monkeypatch):
     fake_sources = [{'title': 'Tool A', 'snippet': 'Desc A', 'url': 'https://example.com/a', 'date': '2026-12-29', 'source': 'web'}]
     fake_llm = lambda *a, **k: json.dumps({
         'items': [
-            {'name': 'ToolA', 'line': 'ToolA：轻量本地命令行代码检索工具，免配置直接索引仓库。'},
+            {'name': 'ToolA', 'url': 'https://example.com/a', 'line': 'ToolA：轻量本地命令行代码检索工具，免配置直接索引仓库。'},
             {'name': 'ToolB', 'line': 'ToolB：开源 PDF 转 Markdown 插件，对公式和表格保留更稳。'},
             {'name': 'ToolC', 'line': 'ToolC：本地模型路由网关，可按任务自动切免费与主力模型。'},
         ]

@@ -19,7 +19,7 @@ if (Test-Path -LiteralPath $pidFile) {
   if ($processInfo -and $processInfo.CommandLine -like '*wechat-group-assistant*app.py*') { $alreadyRunning=$true }
 }
 if (!$alreadyRunning) {
-  $server=Start-Process -FilePath (Join-Path $projectDir '.venv/Scripts/pythonw.exe') -ArgumentList ('"'+(Join-Path $projectDir 'app.py')+'"') -WorkingDirectory $projectDir -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $projectDir 'private/server.log') -RedirectStandardError (Join-Path $projectDir 'private/server-error.log')
+  $server=Start-Process -FilePath (Join-Path $projectDir '.venv/Scripts/pythonw.exe') -ArgumentList ('"'+(Join-Path $projectDir 'app.py')+'"') -WorkingDirectory $projectDir -WindowStyle Hidden -PassThru
   $server.Id | Set-Content -LiteralPath $pidFile
 }
 Start-Process 'http://127.0.0.1:8765'

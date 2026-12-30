@@ -106,11 +106,11 @@ def _is_within_root(path: Path, root: Path):
 def _daily_allowed_for_group(rel: str, group_id):
     """Per-group daily summaries under 09-每日精华总结/<slug>/ are only visible to that group."""
     parts = rel.replace('\\', '/').split('/')
-    if not parts or parts[0] != '09-每日精华总结':
+    if not parts or parts[0] not in ('09-每日精华总结', '11-群聊做梦记忆'):
         return True
     # Only files placed directly under 09-每日精华总结/ (shared manual reviews) or matching group_id subdir are visible.
     if len(parts) == 2:
-        return True
+        return parts[0] == '09-每日精华总结'
     if group_id is None:
         return False
     return parts[1] == _safe_group_slug(group_id)
@@ -130,6 +130,8 @@ def _iter_docs(group_id=None, include_all_daily=False):
     primary, extras = resolve_dirs()
     roots = [(primary, 'kb')] + [(d, 'obsidian') for d in extras]
     auto_dir = resolve_auto_dir()
+    if auto_dir is not None:
+        roots = [(d, 'auto_distill' if d == auto_dir else kind) for d, kind in roots]
     if auto_dir is not None and auto_dir != primary and auto_dir not in extras:
         roots.append((auto_dir, 'auto_distill'))
     docs = []
@@ -142,6 +144,8 @@ def _iter_docs(group_id=None, include_all_daily=False):
             rel = str(p.relative_to(root)).replace('\\', '/')
             if any(part.casefold() in ('03-私密', 'private', '.git') for part in p.relative_to(root).parts):
                 continue
+            if kind != 'auto_distill' and auto_dir and p.is_relative_to(auto_dir):
+                continue  # nested auto root is visited separately with group checks
             if not include_all_daily:
                 if kind == 'auto_distill':
                     if not _auto_allowed_for_group(rel, group_id):
@@ -248,7 +252,11 @@ def search(query, group_id=None, limit=5, max_chars=6500):
         return [], ''
     _, _, docs = _iter_docs(group_id=group_id)
     scored = []
-    q_lower = q.lower()
+    q_lower = q.casefold()
+    # Match API as a token, not inside 'rapid'. Keep Chinese substring recall.
+    patterns = {t: re.compile(r'(?<![a-z0-9])' + re.escape(t) + r'(?![a-z0-9])')
+                for t in terms if t.isascii()}
+    entities = set(re.findall(r'[a-z][a-z0-9]{1,}', q_lower))
     for p, rel, weight, category in docs:
         for ch in _split_sections(p, rel, weight, category):
             hay_title = (ch['source'] + ' ' + ch['rel'] + ' ' + ch.get('meta', '')).lower()
@@ -256,8 +264,9 @@ def search(query, group_id=None, limit=5, max_chars=6500):
             score = 0.0
             matched_terms = 0
             for t in terms:
-                in_title = t in hay_title
-                in_body = t in hay_body
+                pattern = patterns.get(t)
+                in_title = bool(pattern.search(hay_title)) if pattern else t in hay_title
+                in_body = bool(pattern.search(hay_body)) if pattern else t in hay_body
                 if in_title or in_body:
                     matched_terms += 1
                     t_boost = 1.6 if len(t) >= 3 else 1.0
@@ -268,10 +277,18 @@ def search(query, group_id=None, limit=5, max_chars=6500):
                 score += 4.0
             coverage = matched_terms / max(1, min(len(terms), 6))
             final_score = score * (1.0 + coverage) * ch['weight']
+            if entities and not any(patterns[t].search(hay_title + ' ' + hay_body)
+                                    for t in entities if t in patterns):
+                final_score *= 0.25
             scored.append((final_score, ch))
     scored.sort(key=lambda x: (-x[0], -x[1]['mtime']))
     picked, parts, used_chars = [], [], 0
+    seen = set()
     for sc, ch in scored:
+        fingerprint = re.sub(r'\s+', '', ch['text'].casefold())
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
         if len(picked) >= limit:
             break
         block = f"【{ch['category']}｜{ch['source']}】\n{ch['text']}"
