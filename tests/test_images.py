@@ -43,5 +43,5 @@ def test_real_mention_with_image_routes_to_vision(tmp_path,monkeypatch):
         calls.append(kw);return {'answer':'图片是一只猫 🐈'}
     monkeypatch.setattr(core,'answer',answer)
     connectors.process_incoming(mid)
-    assert calls==[{'image':image}]
+    assert len(calls)==1 and calls[0]['image']==image and calls[0]['sender']=='member' and calls[0]['exclude_id']==mid
     with core.db() as c:assert '猫' in c.execute('SELECT content FROM outbox').fetchone()[0]

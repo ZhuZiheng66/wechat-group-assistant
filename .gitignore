@@ -1,5 +1,7 @@
 .venv/
 private/
+knowledge/
+*.log.*
 vendor/
 output/
 __pycache__/

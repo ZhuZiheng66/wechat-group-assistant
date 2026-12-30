@@ -2,6 +2,29 @@ import core
 import transport
 import pytest
 
+def test_no_alt_key_usage_in_transport():
+    # Avoid collisions with desktop keyboard shortcuts.
+    from pathlib import Path
+    src = Path(transport.__file__).read_text('utf-8').lower()
+    assert "'alt'" not in src and '"alt"' not in src and '0x12' not in src
+
+
+def test_ocr_requires_one_exact_button(monkeypatch):
+    from PIL import Image, ImageGrab
+    monkeypatch.setattr(transport, 'foreground', lambda: (42, (10, 20, 1010, 1020)))
+    monkeypatch.setattr(ImageGrab, 'grab', lambda **kw: Image.new('RGB', (1000, 1000)))
+    box = [(0, 0), (20, 0), (20, 10), (0, 10)]
+    button = (box, '发送', .99)
+    for candidates in ([], [button, button], [(box, '发送文件', .99)], [(box, '发送', .5)], [button]):
+        replies = iter([[(box, '示例群', .99)], candidates])
+        monkeypatch.setattr(transport, 'ocr', lambda image: next(replies))
+        if candidates == [button]:
+            assert transport.check({'name':'示例群'})[-1] == (890, 925)
+        else:
+            with pytest.raises(transport.NotReady):
+                transport.check({'name':'示例群'})
+
+
 def test_title_exact_and_member_count():
     assert transport.title_matches('示例群(9)','示例群')
     assert not transport.title_matches('示例社区 内部群(9)','示例群')

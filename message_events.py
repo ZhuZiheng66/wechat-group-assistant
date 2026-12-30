@@ -43,9 +43,12 @@ def reconcile():
     if cfg['paused'] or not cfg['sync_enabled']:
         return
     with core.db() as c:
+        core.disable_unused_placeholder_group(c)
         groups = [r['id'] for r in c.execute('SELECT id FROM groups WHERE enabled=1')]
     errors=[]
     for gid in groups:
+        from supervisor import SUPERVISOR
+        SUPERVISOR.progress()
         try:
             connectors.sync_group(gid, quiet=True)
         except Exception as exc:
@@ -57,22 +60,92 @@ def reconcile():
 
 def worker():
     import connectors
-    while True:
+    if core.config()['paused']:
+        return
+    now_ts = int(core.now().timestamp())
+    with core.db() as c:
+        # Avoid grabbing a writer lock on every idle poll.
+        row = c.execute(
+            "SELECT message_id FROM incoming_jobs WHERE state='queued' AND ready_at<=? ORDER BY ready_at, created LIMIT 1",
+            (now_ts,),
+        ).fetchone()
+        if not row or not c.execute(
+            "UPDATE incoming_jobs SET state='processing' WHERE message_id=? AND state='queued' AND ready_at<=?",
+            (row[0], now_ts),
+        ).rowcount:
+            return
+    try:
+        outcome = connectors.process_incoming(row[0], now_ts=now_ts)
+        if outcome not in ('aggregating', 'retry'):
+            with core.db() as c:
+                c.execute("UPDATE incoming_jobs SET state='done' WHERE message_id=? AND state='processing'", (row[0],))
+        return False if outcome == 'failed' else 'more'
+    except BaseException:
+        with core.db() as c:
+            c.execute("DELETE FROM inbox WHERE message_id=? AND state='processing'", (row[0],))
+            c.execute("UPDATE incoming_jobs SET state='queued', ready_at=? WHERE message_id=? AND state='processing'",
+                      (now_ts + 30, row[0]))
+        raise
+
+
+class Listener:
+    def __init__(self):
+        self.observer = None
+        self.folder = None
+
+    def close(self):
+        observer, self.observer = self.observer, None
+        STATUS['running'] = False
+        if observer:
+            observer.stop()
+            if observer.ident is not None:
+                observer.join(2)
+
+    def __call__(self):
         try:
-            if not core.config()['paused']:
-                with core.db() as c:
-                    c.execute('BEGIN IMMEDIATE')
-                    row = c.execute("SELECT message_id FROM incoming_jobs WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
-                    if row:
-                        c.execute("UPDATE incoming_jobs SET state='processing' WHERE message_id=?", (row[0],))
-                if row:
-                    connectors.process_incoming(row[0])
-                    with core.db() as c:
-                        c.execute("UPDATE incoming_jobs SET state='done' WHERE message_id=?", (row[0],))
-                    continue
+            cfg = core.config()
+            if cfg['paused'] or not cfg['sync_enabled']:
+                self.close()
+                CHANGED.wait(3)
+                CHANGED.clear()
+                return
+            source = core.DATA / 'local-source.json'
+            degraded = False
+            try:
+                if source.exists():
+                    folder = Path(json.loads(source.read_text('utf8'))['db_storage']) / 'message'
+                    obs = self.observer
+                    if not obs or folder != self.folder or not obs.is_alive() or not all(
+                            emitter.is_alive() for emitter in obs.emitters):
+                        self.close()
+                        self.folder = folder
+                        self.observer = Observer()
+                        self.observer.schedule(Handler(), str(folder), recursive=False)
+                        self.observer.start()
+                        STATUS['running'] = True
+                        CHANGED.set()
+                else:
+                    self.close()
+            except Exception as exc:
+                self.close()
+                STATUS['error'] = type(exc).__name__
+                degraded = True  # Poll even if directory notifications failed.
+            if CHANGED.wait(30):
+                CHANGED.clear()
+                time.sleep(.4)
+            try:
+                reconcile()
+            except Exception as exc:
+                STATUS['error'] = str(exc)
+                time.sleep(2)
+                return False
+            if degraded:
+                return False
+            STATUS['error'] = None
         except Exception as exc:
-            core.event('入站处理失败：' + type(exc).__name__, 'error')
-        time.sleep(.25)
+            STATUS['error'] = str(exc)
+            self.close()
+            raise
 
 
 def start():
@@ -80,37 +153,8 @@ def start():
         # A crashed model call may be recomputed; outbox ref prevents duplicate sends.
         c.execute("DELETE FROM inbox WHERE state='processing' AND message_id IN (SELECT message_id FROM incoming_jobs WHERE state='processing')")
         c.execute("UPDATE incoming_jobs SET state='queued' WHERE state='processing'")
+        c.execute("UPDATE incoming_jobs SET state='queued' WHERE message_id IN (SELECT message_id FROM inbox WHERE state='aggregating')")
+    from supervisor import SUPERVISOR
     for i in range(2):
-        threading.Thread(target=worker, name=f'answer-{i}', daemon=True).start()
-
-    def observe():
-        observer = None
-        try:
-            settings = json.loads((core.DATA/'local-source.json').read_text('utf8'))
-            folder = Path(settings['db_storage'])/'message'
-            observer = Observer()
-            observer.schedule(Handler(), str(folder), recursive=False)
-            observer.start()
-            STATUS.update(running=True, error=None)
-            core.event('已启动数据库变更事件监听：真实 @消息进入独立答疑队列')
-            CHANGED.set()
-            while True:
-                signalled = CHANGED.wait(30)  # recovery sweep, not normal delivery latency
-                CHANGED.clear()
-                if signalled:
-                    time.sleep(.4)
-                try:
-                    reconcile()
-                    STATUS['error'] = None
-                except Exception as exc:
-                    STATUS['error'] = str(exc)
-                    CHANGED.set()
-                    time.sleep(2)
-        except Exception as exc:
-            STATUS.update(running=False, error=str(exc))
-            core.event('事件监听未启动：'+str(exc), 'error')
-        finally:
-            if observer:
-                observer.stop()
-                observer.join(2)
-    threading.Thread(target=observe, name='message-events', daemon=True).start()
+        SUPERVISOR.add(f'answer-{i}', worker, .25, 900)
+    SUPERVISOR.add('message-events', Listener(), 0, 600)
